@@ -78,6 +78,8 @@ pub struct ShellData<'a> {
     pub toasts: &'a [Toast],
     /// Whether the sidebar slides when it is shown and hidden, or is there at once.
     pub animations: bool,
+    /// How many photos are currently being dragged from the grid toward sidebar albums.
+    pub dragging_photos: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,6 +200,11 @@ impl Shell {
         self.grab.is_some()
     }
 
+    /// Editable sidebar album row containing `pos`, if any.
+    pub fn drop_album_at(&self, pos: Pos2) -> Option<i64> {
+        self.sidebar.drop_album_at(pos)
+    }
+
     /// Whether the panel that lists what the search box understands is open.
     pub fn search_help_open(&self) -> bool {
         self.search.help_open()
@@ -261,6 +268,7 @@ impl Shell {
             list: data.list,
             here: data.here,
             naming: data.naming,
+            dragging_photos: data.dragging_photos,
         };
         match (found.sidebar, found.sidebar_full) {
             // Sliding closed: drawn, and nobody's. The toggle has stored a name half
@@ -966,6 +974,7 @@ mod tests {
                     saved_as: None,
                     can_save: false,
                     in_search: false,
+                    complete: Default::default(),
                 },
                 sort: self.sort,
                 size: self.tile,
@@ -978,6 +987,7 @@ mod tests {
                 foot: self.foot.as_deref(),
                 toasts: self.toasts.held(),
                 animations: self.animations,
+                dragging_photos: None,
             };
             let (shell, mut actions) = (&mut self.shell, Vec::new());
             let mut search = String::new();

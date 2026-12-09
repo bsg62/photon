@@ -1598,6 +1598,45 @@ impl Engine {
         Ok(())
     }
 
+    /// Stops any scan of `watched_id`, re-roots its folders and items to `new_path` in the
+    /// library, carries cached thumbnails along, moves the OS watch, refreshes the grid, and
+    /// scans the new location.
+    pub fn relocate_folder(
+        self: &Arc<Self>,
+        watched_id: i64,
+        new_path: &Path,
+    ) -> Result<WatchedFolder> {
+        self.removing.lock().insert(watched_id);
+        let result = self.relocate_folder_inner(watched_id, new_path);
+        self.removing.lock().remove(&watched_id);
+        result
+    }
+
+    fn relocate_folder_inner(
+        self: &Arc<Self>,
+        watched_id: i64,
+        new_path: &Path,
+    ) -> Result<WatchedFolder> {
+        self.cancel_scan(watched_id);
+        let relocated = self
+            .lib
+            .relocate_watched_folder(watched_id, new_path, &self.excluded)?;
+        if !relocated.changed {
+            return Ok(relocated.watched);
+        }
+        for (old_key, new_key) in &relocated.moved_thumbs {
+            self.cache.rename(*old_key, *new_key);
+        }
+        self.full_scans.lock().remove(&watched_id);
+        if let Some(service) = self.watcher_service() {
+            service.watch_removed(watched_id, Path::new(&relocated.old_path));
+            service.watch_added(watched_id, Path::new(&relocated.watched.path));
+        }
+        self.refresh_after_write("a folder relocation");
+        self.start_scan(relocated.watched.clone());
+        Ok(relocated.watched)
+    }
+
     /// The root's last full scan that ran to the end (`FullScan`), if one has this session.
     pub(crate) fn last_full_scan(&self, watched_id: i64) -> Option<FullScan> {
         self.full_scans.lock().get(&watched_id).copied()
@@ -6146,6 +6185,42 @@ mod tests {
             f.events.all().last(),
             Some(Recorded::Library(LibraryChanged { len: 0, .. }))
         ));
+    }
+
+    #[test]
+    fn relocate_folder_preserves_albums_edits_and_thumbnails_across_a_move() {
+        let img = jpeg(16, 16);
+        let f = fixture(&[("sub/a.jpg", &img)]);
+        let watched = f.add_photos();
+        f.settle();
+        let item_id = f.engine.grid().1.rows(0, 1)[0].id;
+        let album = f.engine.lib.create_album("Trip", 1).unwrap();
+        f.engine.lib.add_to_album(album.id, &[item_id], 1).unwrap();
+        let edit = photon_core::edit::Edit::new(1, None).unwrap();
+        f.engine.set_item_edit(item_id, edit).unwrap();
+        f.settle();
+
+        // Move the watched directory on disk to a new location outside the old root.
+        let moved_dir = f.dir.path().join("moved_photos");
+        std::fs::rename(&f.photos, &moved_dir).unwrap();
+
+        let relocated = f.engine.relocate_folder(watched.id, &moved_dir).unwrap();
+        f.settle();
+
+        assert_eq!(relocated.id, watched.id);
+        assert_eq!(
+            Path::new(&relocated.path),
+            photon_core::paths::canonicalize(&moved_dir).unwrap()
+        );
+        assert_eq!(f.engine.grid().1.len(), 1);
+        assert_eq!(f.engine.grid().1.rows(0, 1)[0].id, item_id);
+        assert_eq!(f.engine.lib.item_albums(item_id).unwrap(), vec![album.id]);
+        let item = f.engine.lib.item(item_id).unwrap().unwrap();
+        assert_eq!(item.edit, edit);
+        assert_eq!(
+            Path::new(&item.path),
+            Path::new(&relocated.path).join("sub").join("a.jpg")
+        );
     }
 
     /// The startup collection used to walk the whole cache, two files per photo, on every

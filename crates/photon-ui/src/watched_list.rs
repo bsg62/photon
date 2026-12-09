@@ -21,6 +21,9 @@ pub const RESCAN: &str = "Rescan";
 /// What a Rescan that takes no press says under the pointer.
 pub const BEING_SCANNED: &str = "This folder is being scanned";
 pub const REVEAL: &str = "Reveal";
+pub const RELOCATE: &str = "Relocate…";
+pub const RELOCATE_SEND: &str = "Relocate";
+pub const RELOCATE_FIELD: &str = "New folder location";
 pub const REMOVE: &str = "Remove…";
 pub const REMOVE_YES: &str = "Remove";
 pub const ADD_FOLDER: &str = "Add folder…";

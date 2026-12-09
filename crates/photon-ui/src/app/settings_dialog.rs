@@ -69,6 +69,12 @@ pub(super) enum Refused {
     Rename { sent: u64, opening: u64 },
     /// A folder's removal: its row is a row again.
     Remove(i64),
+    /// A folder's relocation: from the inline field (with `sent`) or directly from the picker.
+    Relocate {
+        id: i64,
+        sent: Option<u64>,
+        opening: u64,
+    },
 }
 
 /// A setting to store, on the queue of writes.
@@ -90,6 +96,13 @@ pub(super) enum SettingWrite {
     FaceDetection(bool),
     /// A watched folder taken out of the library: its files stay where they are.
     RemoveFolder(i64),
+    /// A watched folder re-rooted to `path`, keeping its items, albums, edits and faces.
+    RelocateFolder {
+        id: i64,
+        path: String,
+        sent: Option<u64>,
+        opening: u64,
+    },
     /// A folder to watch, from the field it was typed in, and the number it was sent
     /// under.
     AddFolder {
@@ -119,6 +132,12 @@ pub(super) enum SettingWrote {
     Stored,
     /// A watched folder removed: the folder list is read again.
     FolderRemoved(i64),
+    /// A watched folder relocated to a new path.
+    FolderRelocated {
+        folder: WatchedFolder,
+        sent: Option<u64>,
+        opening: u64,
+    },
     FolderAdded {
         folder: WatchedFolder,
         sent: u64,
@@ -170,6 +189,18 @@ pub(super) fn store(engine: &Arc<Engine>, write: SettingWrite) -> Result<Wrote, 
         SettingWrite::RemoveFolder(id) => commands::remove_folder(engine, id)
             .map(|()| SettingWrote::FolderRemoved(id))
             .map_err(refused(Refused::Remove(id)))?,
+        SettingWrite::RelocateFolder {
+            id,
+            path,
+            sent,
+            opening,
+        } => commands::relocate_folder(engine, id, &path)
+            .map(|folder| SettingWrote::FolderRelocated {
+                folder,
+                sent,
+                opening,
+            })
+            .map_err(refused(Refused::Relocate { id, sent, opening }))?,
         SettingWrite::AddFolder {
             path,
             sent,
@@ -282,7 +313,8 @@ impl App {
                     scans.degraded(folder.id),
                     count,
                 );
-                row.going = self.removing.iter().any(|(going, _)| *going == folder.id);
+                row.going = self.removing.iter().any(|(going, _)| *going == folder.id)
+                    || self.relocating.contains(&folder.id);
                 row
             })
             .collect();
@@ -350,9 +382,12 @@ impl App {
             answered = true;
             if let (Ok((asked, answer)), Some(Dialog::Settings(settings))) =
                 (answer, &mut self.dialog)
-                && let Some(adding) = &mut settings.adding
             {
-                adding.checked(&asked, answer);
+                if let Some(adding) = &mut settings.adding {
+                    adding.checked(&asked, answer);
+                } else if let Some((_, field)) = &mut settings.relocating {
+                    field.checked(&asked, answer);
+                }
             }
         }
         if let Some(answer) = self.stats_read.answer() {
@@ -443,6 +478,30 @@ impl App {
                 self.settings_lists.ask(());
                 return;
             }
+            SettingWrote::FolderRelocated {
+                folder,
+                sent,
+                opening,
+            } => {
+                self.relocating.retain(|&id| id != folder.id);
+                self.scans.added(folder.id);
+                if let Some(existing) = self.watched.iter_mut().find(|w| w.id == folder.id) {
+                    *existing = folder.clone();
+                } else {
+                    self.watched.push(folder.clone());
+                }
+                if let Some(Dialog::Settings(settings)) = &mut self.dialog
+                    && settings.opening == opening
+                    && let Some((fid, field)) = &settings.relocating
+                    && *fid == folder.id
+                    && sent.is_none_or(|s| field.waits_for(s))
+                {
+                    settings.relocating = None;
+                }
+                self.folder_list.ask(());
+                self.settings_lists.ask(());
+                return;
+            }
             // Watched, and in the list on hand at once, counting as being scanned until
             // its scan has been heard from - an empty library must not say meanwhile that
             // nothing is watched - as a folder dropped on the window is.
@@ -505,6 +564,7 @@ impl App {
             SettingWrote::Distance(distance) => settings.distance_stored(distance),
             SettingWrote::Stored
             | SettingWrote::FolderRemoved(_)
+            | SettingWrote::FolderRelocated { .. }
             | SettingWrote::FolderAdded { .. }
             | SettingWrote::TagRenamed { .. }
             | SettingWrote::TagRules => {}
@@ -542,12 +602,49 @@ impl App {
                 self.removing.retain(|(going, _)| *going != id);
                 Some(said)
             }
+            (
+                Refused::Relocate {
+                    id,
+                    sent: Some(sent),
+                    opening,
+                },
+                Some(settings),
+            ) if settings.opening == opening
+                && settings
+                    .relocating
+                    .as_ref()
+                    .is_some_and(|(fid, field)| *fid == id && field.waits_for(sent)) =>
+            {
+                self.relocating.retain(|&rid| rid != id);
+                if let Some((_, field)) = &mut settings.relocating {
+                    field.refused(sent, said);
+                }
+                None
+            }
+            (Refused::Relocate { id, .. }, _) => {
+                self.relocating.retain(|&rid| rid != id);
+                Some(said)
+            }
             _ => Some(said),
         }
     }
 
     fn push_setting(&mut self, write: SettingWrite) {
         self.write(Write::Setting(write));
+    }
+
+    /// Relocates watched folder `id` directly from the OS folder picker.
+    pub(super) fn relocate_folder_directly(&mut self, id: i64, path: String) {
+        if !self.relocating.contains(&id) {
+            self.relocating.push(id);
+        }
+        let opening = self.settings_opened;
+        self.push_setting(SettingWrite::RelocateFolder {
+            id,
+            path,
+            sent: None,
+            opening,
+        });
     }
 
     /// Does what was asked in Settings.
@@ -646,6 +743,39 @@ impl App {
                 }
                 Asked::RemoveFolder { id, path } => {
                     settings.ask(Question::RemoveFolder { id, path });
+                }
+                Asked::RelocateOpen(id) => {
+                    settings.let_go_of_question();
+                    self.pick_folder(super::pick::PickFor::Relocate(id));
+                }
+                Asked::RelocateChoose => self.pick_folder(super::pick::PickFor::RelocateField),
+                Asked::RelocatePath(text) => {
+                    if let Some(ask) =
+                        (settings.relocating.as_mut()).and_then(|(_, field)| field.type_in(text))
+                    {
+                        self.adding_check.ask(ask);
+                    }
+                }
+                Asked::RelocateSend => {
+                    let opening = settings.opening;
+                    if let Some((id, (path, sent))) = settings
+                        .relocating
+                        .as_mut()
+                        .and_then(|(id, field)| field.send().map(|pair| (*id, pair)))
+                    {
+                        if !self.relocating.contains(&id) {
+                            self.relocating.push(id);
+                        }
+                        self.push_setting(SettingWrite::RelocateFolder {
+                            id,
+                            path,
+                            sent: Some(sent),
+                            opening,
+                        });
+                    }
+                }
+                Asked::RelocateClose => {
+                    settings.relocating = None;
                 }
                 Asked::AddChoose => self.pick_folder(super::pick::PickFor::AddFolder),
                 Asked::RevealWatched(id) => {

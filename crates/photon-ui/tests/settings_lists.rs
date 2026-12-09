@@ -206,6 +206,41 @@ fn a_folder_is_removed_after_its_row_asks_and_its_files_stay() {
     assert!(pictures.join("a.jpg").is_file() && pictures.join("b.jpg").is_file());
 }
 
+// Relocate… opens the inline field where no picker opens, accepts a new path, and moves
+// the watched folder in the library while keeping its photos and albums.
+#[test]
+fn a_folder_is_relocated_through_its_inline_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut harness, mut driver, pictures) = opened_at(dir.path(), "Folders");
+    let engine = harness.state().engine().clone();
+    let item_id = engine.grid().1.rows(0, 1)[0].id;
+    let album = commands::create_album(&engine, "Kept").unwrap();
+    commands::add_to_album(&engine, album.id, &[item_id]).unwrap();
+
+    let moved = dir.path().join("Relocated");
+    std::fs::rename(&pictures, &moved).unwrap();
+
+    press(&mut driver, &mut harness, watched_list::RELOCATE);
+    driver.until(&mut harness, "the relocate field open", |app| {
+        settings(app).is_some_and(|s| s.relocating.is_some())
+    });
+    driver.act(&mut harness);
+    typed(&mut driver, &mut harness, moved.to_str().unwrap());
+    driver.until(&mut harness, "the relocate path passed", |app| {
+        settings(app)
+            .and_then(|s| s.relocating.as_ref())
+            .is_some_and(|(_, f)| matches!(f.dest(), Dest::Passed(_)))
+    });
+    key(&mut driver, &mut harness, Key::Enter);
+    let expected = stored(&moved);
+    driver.until(&mut harness, "the folder relocated", |app| {
+        watched(app) == vec![expected.clone()]
+            && settings(app).is_some_and(|s| s.relocating.is_none())
+            && app.photos() == 2
+    });
+    assert_eq!(engine.lib.item_albums(item_id).unwrap(), vec![album.id]);
+}
+
 /// Keywords put on the library's photos: `hiking` on both, `lake` on one.
 fn keyworded(driver: &mut Driver, harness: &mut Harness<'_>) {
     let engine = harness.state().engine().clone();

@@ -40,7 +40,7 @@ pub use albums::{Album, AlbumSummary};
 pub use detected_faces::{EmbedCandidate, FaceCandidate};
 pub use duplicates::{CopiesArg, HashCandidate, ItemCopy};
 pub use faces::{ItemFace, Person};
-pub use folders::{Folder, WatchedFolder};
+pub use folders::{Folder, RelocatedFolder, WatchedFolder};
 pub use items::{FolderItem, Item, KnownItem, MoveCandidate, NewItem, RECENT_LIMIT, is_starred};
 pub use people::{
     FaceFilter, NamedItems, NamedPerson, Offer, PageFace, PageGroup, PeoplePage, RemovedItems,
@@ -49,7 +49,7 @@ pub use people::{
 pub use searches::SavedSearch;
 pub use settings::{GridTile, ThemeChoice};
 pub use similar::{HashedPhoto, SimilarCandidate};
-pub use stats::{CameraCount, LensCount, LibraryStats, STATS_TOP, YearCount};
+pub use stats::{CameraCount, Gear, LensCount, LibraryStats, STATS_TOP, YearCount};
 pub use tags::{TagCount, TagRule};
 
 use crate::Result;

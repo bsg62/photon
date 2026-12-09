@@ -91,6 +91,10 @@ pub(crate) fn add_id() -> Id {
     Id::new("settings-add-folder")
 }
 
+pub(crate) fn relocate_id() -> Id {
+    Id::new("settings-relocate-folder")
+}
+
 /// A folder's "Remove…" and a keyword's: what the keyboard comes back to when the
 /// question it asked is answered.
 fn remove_folder_id(id: i64) -> Id {
@@ -112,6 +116,7 @@ impl SettingsView {
             || (settings.renamer.editing().is_some() && focused == Some(rename_id()))
             || (!settings.filter.is_empty() && focused == Some(filter_id()))
             || (settings.adding.is_some() && focused == Some(add_id()))
+            || (settings.relocating.is_some() && focused == Some(relocate_id()))
     }
 }
 
@@ -135,6 +140,7 @@ pub struct SettingsView {
     /// is typed in was: a field opened is given the keyboard, and a history of its own.
     renaming: Option<String>,
     adding: bool,
+    relocating: Option<i64>,
 }
 
 /// A column painted by hand and scrolled by a number of its own: how far it is scrolled,
@@ -653,6 +659,8 @@ impl SettingsView {
                 Asked::RenameCancel
             } else if focused == Some(filter_id()) {
                 Asked::Filter(String::new())
+            } else if focused == Some(relocate_id()) {
+                Asked::RelocateClose
             } else {
                 Asked::AddClose
             });
@@ -1060,7 +1068,111 @@ impl SettingsView {
                 self.question(ui, page, question, remove_folder_id(folder.id), palette);
                 page.gap(S[1]);
             }
+            if let Some((rel_id, field)) = &settings.relocating
+                && *rel_id == folder.id
+            {
+                page.gap(S[1]);
+                if self.relocating != Some(folder.id) {
+                    opened_field(ui, relocate_id(), field.path());
+                }
+                let in_field = ui.memory(|memory| memory.has_focus(relocate_id()));
+                let enter = in_field
+                    && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+                let rrow = page.row(CONTROL);
+                page.put(rrow.bottom());
+                let send = button_width(ui, watched_list::RELOCATE_SEND);
+                let choose = button_width(ui, CHOOSE);
+                let cancel = button_width(ui, CANCEL);
+                let cancel_at =
+                    Rect::from_min_max(pos2(rrow.right() - cancel, rrow.top()), rrow.max);
+                let send_at = Rect::from_min_size(
+                    pos2(cancel_at.left() - S[0] - send, rrow.top()),
+                    vec2(send, CONTROL),
+                );
+                let choose_at = Rect::from_min_size(
+                    pos2(send_at.left() - S[0] - choose, rrow.top()),
+                    vec2(choose, CONTROL),
+                );
+                let field_at =
+                    Rect::from_min_max(rrow.min, pos2(choose_at.left() - S[0], rrow.bottom()));
+                let (output, text) = text_field(
+                    ui,
+                    page,
+                    field_at,
+                    Field {
+                        id: relocate_id(),
+                        text: field.path(),
+                        placeholder: watched_list::PLACEHOLDER,
+                        label: watched_list::RELOCATE_FIELD,
+                        refused: field.problem().is_some(),
+                    },
+                    palette,
+                );
+                let look = if field.busy() { Look::Off } else { Look::Plain };
+                if page.sees(choose_at)
+                    && button(
+                        ui,
+                        choose_at,
+                        Id::new("settings-relocate-choose"),
+                        CHOOSE,
+                        look,
+                    )
+                    .clicked()
+                {
+                    page.asked.push(Asked::RelocateChoose);
+                }
+                let passed = matches!(field.dest(), crate::export_dialog::Dest::Passed(_));
+                let look = if passed && !field.busy() {
+                    Look::Primary
+                } else {
+                    Look::Off
+                };
+                let pressed = page.sees(send_at)
+                    && button(
+                        ui,
+                        send_at,
+                        Id::new("settings-relocate-send"),
+                        watched_list::RELOCATE_SEND,
+                        look,
+                    )
+                    .clicked();
+                let cancelled = page.sees(cancel_at)
+                    && button(
+                        ui,
+                        cancel_at,
+                        Id::new("settings-relocate-cancel"),
+                        CANCEL,
+                        Look::Plain,
+                    )
+                    .clicked();
+                if output.response.changed() {
+                    page.asked.push(Asked::RelocatePath(text));
+                }
+                if enter || pressed {
+                    page.asked.push(Asked::RelocateSend);
+                }
+                if cancelled {
+                    page.asked.push(Asked::RelocateClose);
+                }
+                page.gap(S[0]);
+                let line = small_line;
+                let said_at = page.y;
+                match field.problem() {
+                    Some(why) => {
+                        let rect = page.words(
+                            ui,
+                            why,
+                            small.clone(),
+                            color(palette.danger),
+                            Id::new("settings-relocate-problem"),
+                        );
+                        page.put(rect.bottom().max(said_at + line));
+                    }
+                    None => page.put(said_at + line),
+                }
+            }
         }
+        self.relocating = settings.relocating.as_ref().map(|(id, _)| *id);
         page.gap(S[2]);
         match &settings.adding {
             None => {
@@ -1206,7 +1318,8 @@ impl SettingsView {
             )
         };
         let remove_at = at(row.right(), watched_list::REMOVE);
-        let reveal_at = at(remove_at.left() - S[0], watched_list::REVEAL);
+        let relocate_at = at(remove_at.left() - S[0], watched_list::RELOCATE);
+        let reveal_at = at(relocate_at.left() - S[0], watched_list::REVEAL);
         let rescan_at = at(reveal_at.left() - S[0], RESCAN);
         let room = rescan_at.left() - S[2] - row.left();
         let painter = page.painter.clone();
@@ -1297,6 +1410,16 @@ impl SettingsView {
         );
         if reveal.clicked() {
             page.asked.push(Asked::RevealWatched(folder.id));
+        }
+        let relocate = button(
+            ui,
+            relocate_at,
+            Id::new(("settings-relocate", folder.id)),
+            watched_list::RELOCATE,
+            if folder.going { Look::Off } else { Look::Plain },
+        );
+        if relocate.clicked() {
+            page.asked.push(Asked::RelocateOpen(folder.id));
         }
         let look = if folder.going { Look::Off } else { Look::Warn };
         let remove = button(

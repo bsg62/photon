@@ -25,13 +25,17 @@ use crate::{
 };
 use std::sync::mpsc;
 
-/// Which field asked for a folder, or none: a folder to watch.
+/// Which field asked for a folder, or none: a folder to watch or relocate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PickFor {
     Export,
     AddFolder,
     /// "Add folder…": the folder chosen is watched.
     Watch,
+    /// "Relocate…" on a folder's row: the folder chosen relocates that watched folder.
+    Relocate(i64),
+    /// "Choose…" beside the inline relocate field: puts the chosen folder into the field.
+    RelocateField,
 }
 
 /// The picker that is open.
@@ -47,6 +51,7 @@ fn title(of: PickFor) -> &'static str {
     match of {
         PickFor::Export => "Export copies to…",
         PickFor::AddFolder | PickFor::Watch => "Add a folder to photon",
+        PickFor::Relocate(_) | PickFor::RelocateField => "Relocate folder to…",
     }
 }
 
@@ -59,7 +64,8 @@ impl App {
             // taken for "Add folder…": the folder chosen in it would be watched, at once
             // and with nothing to confirm, as the destination of an export it was asked
             // for. A field it is taken for still shows the folder before anything is done.
-            if of == PickFor::Watch && picking.of == PickFor::Export {
+            if matches!(of, PickFor::Watch | PickFor::Relocate(_)) && picking.of == PickFor::Export
+            {
                 return;
             }
             picking.of = of;
@@ -100,9 +106,9 @@ impl App {
         let Some(Picking { of, opening, .. }) = self.picking.take() else {
             return false;
         };
-        // A folder to watch is watched whatever is on screen by then: it was asked for
-        // by the user, for nothing but itself.
-        if of != PickFor::Watch && opening != self.dialog_openings {
+        // A folder to watch or relocate acts on the library directly, even if Settings closed
+        // meanwhile.
+        if !matches!(of, PickFor::Watch | PickFor::Relocate(_)) && opening != self.dialog_openings {
             return true;
         }
         let folder = match answer {
@@ -116,6 +122,10 @@ impl App {
                 // question (which a late answer - `zenity` failing after it showed - met).
                 if of == PickFor::Watch && matches!(self.dialog, None | Some(Dialog::Settings(_))) {
                     self.type_a_folder();
+                } else if let PickFor::Relocate(id) = of
+                    && matches!(self.dialog, Some(Dialog::Settings(_)))
+                {
+                    self.type_relocate_folder(id);
                 }
                 return true;
             }
@@ -129,6 +139,10 @@ impl App {
             self.write(super::Write::Watch { paths: vec![text] });
             return true;
         }
+        if let PickFor::Relocate(id) = of {
+            self.relocate_folder_directly(id, text);
+            return true;
+        }
         match (of, &mut self.dialog) {
             (PickFor::Export, Some(Dialog::Export(export))) => {
                 if let Some(ask) = export.type_in(text) {
@@ -138,6 +152,13 @@ impl App {
             (PickFor::AddFolder, Some(Dialog::Settings(settings))) => {
                 if let Some(adding) = &mut settings.adding
                     && let Some(ask) = adding.type_in(text)
+                {
+                    self.adding_check.ask(ask);
+                }
+            }
+            (PickFor::RelocateField, Some(Dialog::Settings(settings))) => {
+                if let Some((_, field)) = &mut settings.relocating
+                    && let Some(ask) = field.type_in(text)
                 {
                     self.adding_check.ask(ask);
                 }
@@ -154,8 +175,20 @@ impl App {
         }
         if let Some(Dialog::Settings(settings)) = &mut self.dialog {
             settings.section = crate::settings::Section::Folders;
+            settings.relocating = None;
             if settings.adding.is_none() {
                 settings.adding = Some(Default::default());
+            }
+        }
+    }
+
+    /// Opens the inline relocate path field under watched folder `id` in Settings.
+    pub(super) fn type_relocate_folder(&mut self, id: i64) {
+        if let Some(Dialog::Settings(settings)) = &mut self.dialog {
+            settings.section = crate::settings::Section::Folders;
+            settings.adding = None;
+            if settings.relocating.as_ref().map(|(fid, _)| *fid) != Some(id) {
+                settings.relocating = Some((id, Default::default()));
             }
         }
     }

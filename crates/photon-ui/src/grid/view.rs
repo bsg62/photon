@@ -89,9 +89,19 @@ struct Press {
     origin: (f64, f64),
     /// What was held as it went down: a band begun with Ctrl, Cmd or Shift adds.
     modifiers: Modifiers,
-    /// Whether it has been a band. One that has is no click when the button comes up,
-    /// and one whose band was abandoned draws no second: the rest of it is nobody's.
+    /// Whether this press started on an already-selected photo (without modifiers) while
+    /// dragging photos onto sidebar albums is available.
+    drag_selected: bool,
+    /// Whether it has been a band or photo drag. One that has is no click when the button
+    /// comes up, and one whose drag was abandoned starts no second: the rest of it is nobody's.
     banded: bool,
+}
+
+/// An in-app drag of selected photos toward a sidebar album.
+#[derive(Clone, Debug)]
+struct PhotoDrag {
+    ids: Vec<i64>,
+    pointer: egui::Pos2,
 }
 
 /// What a frame's presses on the photos came to (`GridView::take_pointer`).
@@ -101,6 +111,8 @@ struct Taken {
     click: Option<(egui::Pos2, Modifiers)>,
     /// Where the other button went down, asking for the menu.
     menu: Option<egui::Pos2>,
+    /// Selected photos released at the end of a drag: their ids in grid order, and where.
+    dropped: Option<(Vec<i64>, egui::Pos2)>,
 }
 
 /// A rubber band being drawn, from its press's origin to the pointer.
@@ -166,9 +178,11 @@ pub struct GridData<'a> {
     /// from, whatever else changed. None for every other grid, which glides only when
     /// its columns change under the same sections.
     pub glide_from: Option<&'a GridIndex>,
-    /// The photo whose tile is drawn as an empty place: the viewer's photo on its way
-    /// back into it, drawn over the grid by the application, is not to be seen twice.
+    /// Whether the tile of `GridData::hollow` was drawn, empty.
     pub hollow: Option<i64>,
+    /// Whether dragging an already-selected photo starts a drag to sidebar albums rather
+    /// than a rubber band (true while the sidebar is visible and holds editable albums).
+    pub can_drag_photos: bool,
 }
 
 /// A key the grid answers, read from the frame's input.
@@ -313,6 +327,10 @@ pub struct GridOutput {
     pub gliding: bool,
     /// Whether the tile of `GridData::hollow` was drawn, empty.
     pub hollowed: bool,
+    /// Active drag of selected photos: how many photos, and the current pointer position.
+    pub dragging: Option<(usize, egui::Pos2)>,
+    /// Selected photos released at the end of a drag: their ids and release position.
+    pub dropped: Option<(Vec<i64>, egui::Pos2)>,
 }
 
 /// A key that asks something of the selection, with the selection as it was at that
@@ -372,9 +390,11 @@ pub struct GridView {
     drawn: Option<(Rect, f64)>,
     /// Whether something else had the keyboard when the grid was last drawn.
     elsewhere: bool,
-    /// The press of the primary button on the photos that is going on, and its band.
+    /// The press of the primary button on the photos that is going on, and its band or drag.
     press: Option<Press>,
     band: Option<Band>,
+    dragging: Option<PhotoDrag>,
+    dropped: Option<(Vec<i64>, egui::Pos2)>,
     /// Whether Escape was down when the grid was last drawn.
     escape_down: bool,
     /// What this frame's input asked that the application answers: taken with the
@@ -585,6 +605,11 @@ impl GridView {
             open: self.open.take(),
             gliding,
             hollowed,
+            dragging: self
+                .dragging
+                .as_ref()
+                .map(|drag| (drag.ids.len(), drag.pointer)),
+            dropped: self.dropped.take(),
         }
     }
 
@@ -920,7 +945,16 @@ impl GridView {
             ui.id().with("grid-photos"),
             Sense::CLICK | Sense::DRAG,
         );
-        let taken = self.take_pointer(ui, area, &response, index, selection, laid.tile);
+        let taken = self.take_pointer(
+            ui,
+            area,
+            &response,
+            index,
+            selection,
+            laid.tile,
+            data.can_drag_photos,
+        );
+        self.dropped = taken.dropped;
         let top = self.scroll.position();
         // The pinned header lies over a row of photos, and a press on it is the
         // header's: the photo under it is one nobody can see. Its full height from the
@@ -993,7 +1027,12 @@ impl GridView {
         let was_elsewhere = std::mem::replace(&mut self.elsewhere, elsewhere);
         // A drag owns the grid while it lasts: Escape abandons it (`take_pointer`) and
         // every other key is ignored, not acted on under a rectangle that is selecting.
-        if elsewhere || was_elsewhere || !data.keys || self.band.is_some() {
+        if elsewhere
+            || was_elsewhere
+            || !data.keys
+            || self.band.is_some()
+            || self.dragging.is_some()
+        {
             return;
         }
         let pointed = ui.input(|input| {
@@ -1088,6 +1127,7 @@ impl GridView {
     ///   the Svelte grid's did when a touch was taken from it;
     /// - the selection is cleared under it by a grid of other results: nothing is put
     ///   back, the band having begun in the grid before.
+    #[allow(clippy::too_many_arguments)]
     fn take_pointer(
         &mut self,
         ui: &egui::Ui,
@@ -1096,6 +1136,7 @@ impl GridView {
         index: &GridIndex,
         selection: &mut Selection,
         tile: f64,
+        can_drag_photos: bool,
     ) -> Taken {
         let top = self.scroll.position();
         let (buttons, pointer, taken, escape) = ui.input(|input| {
@@ -1164,24 +1205,37 @@ impl GridView {
                 let on_pinned =
                     pinned_header(&self.rows, &self.headers, top).is_some() && y < HEADER;
                 let photos = on_photos(at) && !on_pinned && !index.is_empty();
+                let origin = (f64::from(at.x - area.left()), y + top);
+                let drag_selected = photos
+                    && can_drag_photos
+                    && !modifiers.command
+                    && !modifiers.shift
+                    && tile_at(&self.rows, origin.0, origin.1, tile)
+                        .and_then(|offset| index.rows(offset, 1).first())
+                        .is_some_and(|entry| selection.is_selected(entry.id));
                 self.press = photos.then_some(Press {
                     at,
-                    origin: (f64::from(at.x - area.left()), y + top),
+                    origin,
                     modifiers,
+                    drag_selected,
                     banded: false,
                 });
             } else if let Some(press) = self.press.take() {
-                match self.band.take() {
-                    // (One whose selection was cleared under it ends as nothing:
-                    // `band_end` finds no band to end.)
-                    Some(band) => {
-                        let covered =
-                            items_in_rect(&self.rows, span(&press, &band, area, top), tile);
-                        selection.band_end(index, &covered);
+                if let Some(drag) = self.dragging.take() {
+                    answer.dropped = Some((drag.ids, at));
+                } else {
+                    match self.band.take() {
+                        // (One whose selection was cleared under it ends as nothing:
+                        // `band_end` finds no band to end.)
+                        Some(band) => {
+                            let covered =
+                                items_in_rect(&self.rows, span(&press, &band, area, top), tile);
+                            selection.band_end(index, &covered);
+                        }
+                        // It never was a band: a click, however long the button was down.
+                        None if !press.banded => answer.click = Some((at, modifiers)),
+                        None => {}
                     }
-                    // It never was a band: a click, however long the button was down.
-                    None if !press.banded => answer.click = Some((at, modifiers)),
-                    None => {}
                 }
             }
         }
@@ -1193,7 +1247,7 @@ impl GridView {
         if self.band.is_some() && !selection.banding() {
             self.band = None;
         }
-        if escaped && self.band.is_some() {
+        if escaped && (self.band.is_some() || self.dragging.is_some()) {
             self.abandon(selection);
             ui.input_mut(|input| {
                 input.events.retain(|event| {
@@ -1208,29 +1262,43 @@ impl GridView {
                 });
             });
         }
-        // It is a band once the pointer has gone further from where the button went
+        // It is a drag once the pointer has gone further from where the button went
         // down than a click may; a press held still, however long, is none.
         let reach = ui
             .ctx()
             .options(|options| options.input_options.max_click_dist);
         if self.band.is_none()
+            && self.dragging.is_none()
             && !press.banded
             && let Some(pointer) = pointer.filter(|pointer| pointer.distance(press.at) > reach)
         {
             press.banded = true;
             self.press = Some(press);
-            selection.band_begin(press.modifiers.command || press.modifiers.shift);
-            self.band = Some(Band {
-                pointer,
-                scrolled_at: None,
-            });
+            if press.drag_selected {
+                let ids = selection.ids(index);
+                if !ids.is_empty() {
+                    self.dragging = Some(PhotoDrag { ids, pointer });
+                }
+            } else {
+                selection.band_begin(press.modifiers.command || press.modifiers.shift);
+                self.band = Some(Band {
+                    pointer,
+                    scrolled_at: None,
+                });
+            }
             // A drag on the photos gives them the keys, as a click on one does: egui
             // takes the keyboard off a widget at a click elsewhere, not at a press that
-            // becomes a drag, and the Escape that abandons this band would be a text
+            // becomes a drag, and the Escape that abandons this drag would be a text
             // field's to answer first.
             if let Some(focused) = ui.memory(|memory| memory.focused()) {
                 ui.memory_mut(|memory| memory.surrender_focus(focused));
             }
+        }
+        if let Some(drag) = &mut self.dragging {
+            if let Some(pointer) = pointer {
+                drag.pointer = pointer;
+            }
+            return answer;
         }
         let Some(mut band) = self.band else {
             return answer;
@@ -1277,8 +1345,9 @@ impl GridView {
         answer
     }
 
-    /// Lets go of a band without keeping it: what was selected before it is put back.
+    /// Lets go of a band or photo drag without keeping it.
     fn abandon(&mut self, selection: &mut Selection) {
+        self.dragging = None;
         if self.band.take().is_some() {
             selection.band_cancel();
         }
@@ -1937,6 +2006,7 @@ mod tests {
                 animations: self.animations,
                 glide_from: self.glide_from.as_ref(),
                 hollow: None,
+                can_drag_photos: false,
             };
             let (view, thumbs, space) = (&mut self.view, &mut self.thumbs, self.space_above);
             let selection = &mut self.selection;

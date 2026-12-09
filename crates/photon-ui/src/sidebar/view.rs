@@ -67,6 +67,8 @@ pub struct SidebarData<'a> {
     pub here: Option<i64>,
     /// The name being typed, drawn in the place of the entry it is the name of.
     pub naming: Option<Naming<'a>>,
+    /// How many photos are currently being dragged from the grid toward sidebar albums.
+    pub dragging_photos: Option<usize>,
 }
 
 /// The one field of the sidebar, as `rename.rs` holds it.
@@ -152,6 +154,8 @@ pub struct SidebarView {
     /// it. Not where the rename was begun from the grid, whose keys they then are.
     back_to: Option<What>,
     from_grid: bool,
+    /// Visible editable album rows drawn in the last frame, for photo drag-and-drop hit testing.
+    album_rects: Vec<(i64, Rect)>,
 }
 
 /// An entry and where it was when the list was last drawn. When the entries are built
@@ -237,6 +241,8 @@ struct Frame<'a> {
     panel: Rect,
     palette: &'a Palette,
     here: Option<i64>,
+    /// Editable album row currently hovered during a photo drag from the grid.
+    drop_target: Option<i64>,
 }
 
 impl SidebarView {
@@ -263,10 +269,19 @@ impl SidebarView {
     /// grid's, where `h` hides a photo.
     pub fn not_drawn(&mut self) {
         self.field = None;
+        self.album_rects.clear();
+    }
+
+    /// Editable album whose visible row contains `pos`, if any.
+    pub fn drop_album_at(&self, pos: Pos2) -> Option<i64> {
+        self.album_rects
+            .iter()
+            .find_map(|(id, rect)| rect.contains(pos).then_some(*id))
     }
 
     /// Draws the sidebar in `rect` and answers what was done in it.
     pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, data: &SidebarData<'_>) -> Shown {
+        self.album_rects.clear();
         let palette = palette(ui.ctx());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, color(palette.chrome));
@@ -303,22 +318,62 @@ impl SidebarView {
         self.take_input(ui, bar, over);
 
         let top = snapped(self.scroll.position(), f64::from(ui.pixels_per_point()));
+        let visible_clip = rect.intersect(ui.clip_rect());
+        let drag_pointer = data
+            .dragging_photos
+            .and_then(|_| ui.input(|i| i.pointer.latest_pos()));
+        let in_view = self.stack.range(top, top + viewport);
+
+        // Pre-record editable album row rects in view so `drop_album_at` works in this frame
+        // and the hovered target row can be highlighted while drawn below.
+        let mut drop_target = None;
+        for index in in_view.clone() {
+            let entry = &list.entries[index];
+            if let What::Album(id) = entry.what
+                && entry.detail != Detail::Picasa
+                && naming.is_none_or(|(at, _)| at != index)
+            {
+                let band = Rect::from_min_max(
+                    pos2(
+                        rect.left(),
+                        rect.top() + (self.stack.top(index) - top) as f32,
+                    ),
+                    pos2(
+                        rect.right() - BAR,
+                        rect.top() + (self.stack.bottom(index) - top) as f32,
+                    ),
+                );
+                let row =
+                    Rect::from_min_max(pos2(band.left() + INSET, band.bottom() - ROW), band.max)
+                        .intersect(visible_clip);
+                if row.is_positive() {
+                    self.album_rects.push((id, row));
+                    if drag_pointer.is_some_and(|p| row.contains(p)) {
+                        drop_target = Some(id);
+                    }
+                }
+            }
+        }
+        if drop_target.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        }
+
         let frame = Frame {
             painter: &painter,
             panel: rect,
             palette,
             here: data.here,
+            drop_target,
         };
         // A child that draws nothing and takes no press outside the sidebar: a row half
         // scrolled out is cut at the edge, its icon with it, and the bar over that edge
         // keeps its own presses. The clip has to be set: `new_child` gives the child the
         // parent's, whatever its `max_rect`.
         let mut inner = ui.new_child(UiBuilder::new().max_rect(rect));
-        inner.set_clip_rect(rect.intersect(ui.clip_rect()));
+        inner.set_clip_rect(visible_clip);
         let ui = &mut inner;
         let mut shown = Shown::default();
         let mut drawn = None;
-        let in_view = self.stack.range(top, top + viewport);
         // And a row past each edge, cut away: a row that is drawn is a stop of the Tab
         // key, and with only those in sight drawn the keyboard could not walk on to the
         // rows below the edge - the one it is taken to is then brought into sight (below).
@@ -1004,7 +1059,16 @@ fn draw_row(ui: &mut egui::Ui, frame: &Frame<'_>, band: Rect, entry: &Entry) -> 
             // A folder is a place in the grid, never the view shown: it says neither.
             let current = (!matches!(entry.what, What::Folder(_))).then_some(entry.active);
             let response = hinted(button(ui, row, entry, &entry.label, current), &entry.hint);
-            if entry.active {
+            let is_drop = matches!(entry.what, What::Album(id) if frame.drop_target == Some(id));
+            if is_drop {
+                painter.rect_filled(row, R[2], color(palette.accent_soft));
+                painter.rect_stroke(
+                    row,
+                    R[2],
+                    Stroke::new(2.0, color(palette.accent)),
+                    StrokeKind::Inside,
+                );
+            } else if entry.active {
                 painter.rect_filled(row, R[2], color(palette.accent_soft));
             } else if response.hovered() {
                 painter.rect_filled(row, R[2], color(palette.hover));
@@ -1208,6 +1272,7 @@ mod tests {
                         count: 5,
                         total: 5,
                     }],
+                    gear: Default::default(),
                 },
                 folders: ids
                     .clone()
@@ -1347,6 +1412,7 @@ mod tests {
                     text,
                     busy: *busy,
                 }),
+                dragging_photos: None,
             };
             let (view, above, beside) = (&mut self.view, self.above, self.beside);
             let (below, drawn_to) = (self.below, self.drawn_to);

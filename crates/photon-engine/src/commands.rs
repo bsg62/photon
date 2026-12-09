@@ -314,6 +314,14 @@ pub fn remove_folder(engine: &Arc<Engine>, watched_id: i64) -> CmdResult<()> {
     Ok(engine.remove_folder(watched_id)?)
 }
 
+pub fn relocate_folder(
+    engine: &Arc<Engine>,
+    watched_id: i64,
+    path: &str,
+) -> CmdResult<WatchedFolder> {
+    Ok(engine.relocate_folder(watched_id, Path::new(path))?)
+}
+
 /// Kept apart from `list_folders`, which runs on every scan completion and folder-status
 /// event; only the Settings dialog needs an aggregate over every item.
 pub fn watched_folder_stats(engine: &Engine) -> CmdResult<Vec<WatchedFolderStats>> {
@@ -332,6 +340,10 @@ pub fn watched_folder_stats(engine: &Engine) -> CmdResult<Vec<WatchedFolderStats
 /// section opens, not kept up to date: it reads every visible photo.
 pub fn library_stats(engine: &Engine) -> CmdResult<photon_core::library::LibraryStats> {
     Ok(engine.lib.stats()?)
+}
+
+pub fn list_gear(engine: &Engine) -> CmdResult<photon_core::library::Gear> {
+    Ok(engine.lib.gear()?)
 }
 
 pub fn app_info(engine: &Engine) -> AppInfo {

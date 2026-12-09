@@ -1,4 +1,6 @@
 use super::Library;
+use crate::edit::{Crop, Edit};
+use crate::media::fingerprint;
 use crate::paths;
 use crate::{Error, Result};
 use rusqlite::{OptionalExtension, Row, params};
@@ -12,6 +14,18 @@ pub struct WatchedFolder {
     pub id: i64,
     pub path: String,
     pub online: bool,
+}
+
+/// The outcome of [`Library::relocate_watched_folder`]: the updated watched folder, its
+/// previous root path (so the watcher can unregister it), and the `(old_key, new_key)`
+/// thumbnail keys of every item whose path changed (so the cache can rename its files).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocatedFolder {
+    pub watched: WatchedFolder,
+    pub old_path: String,
+    pub moved_thumbs: Vec<(u64, u64)>,
+    /// False when the new path is identical to the stored path and nothing was rewritten.
+    pub changed: bool,
 }
 
 /// `watched_photo_counts`' query, shared with its plan test. The `+` keeps the planner from
@@ -116,6 +130,224 @@ impl Library {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Re-roots a watched folder and every folder and item under it to `new_path` in one
+    /// transaction, keeping every row id so albums, user keywords, edits, faces, people,
+    /// hidden flags, folder aliases and `last_folder` survive moving a drive or copying
+    /// `library.db` to another machine.
+    ///
+    /// `new_path` must exist as a directory, lie outside `excluded`, and not overlap any
+    /// *other* watched folder. Relocating to the exact stored path is a no-op.
+    pub fn relocate_watched_folder(
+        &self,
+        id: i64,
+        new_path: &Path,
+        excluded: &[PathBuf],
+    ) -> Result<RelocatedFolder> {
+        let canonical = paths::canonicalize(new_path)
+            .map_err(|_| Error::FolderNotFound(new_path.to_path_buf()))?;
+        if !canonical.is_dir() {
+            return Err(Error::NotAFolder(new_path.to_path_buf()));
+        }
+        for ex in excluded {
+            let ex = paths::canonicalize(ex).unwrap_or_else(|_| ex.clone());
+            if paths::is_within(&canonical, &ex) {
+                return Err(Error::FolderExcluded {
+                    path: ex.display().to_string(),
+                });
+            }
+        }
+        let new_root_str = canonical
+            .to_str()
+            .ok_or_else(|| Error::NonUtf8Path(canonical.clone()))?
+            .to_owned();
+
+        let mut conn = self.writer();
+        let tx = conn.transaction()?;
+
+        let existing: Option<WatchedFolder> = tx
+            .query_row(
+                "SELECT id, path, online FROM watched_folders WHERE id = ?1",
+                params![id],
+                row_to_watched,
+            )
+            .optional()?;
+        let existing = existing.ok_or(Error::NotFound(id))?;
+
+        let others: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, path FROM watched_folders WHERE id != ?1")?;
+            stmt.query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (_, other_path) in &others {
+            if paths::overlaps(&canonical, Path::new(other_path)) {
+                return Err(Error::FolderOverlap {
+                    existing: other_path.clone(),
+                });
+            }
+        }
+
+        let old_root = existing.path.clone();
+        if new_root_str == old_root {
+            if !existing.online {
+                tx.execute(
+                    "UPDATE watched_folders SET online = 1 WHERE id = ?1",
+                    params![id],
+                )?;
+                tx.commit()?;
+            }
+            return Ok(RelocatedFolder {
+                watched: WatchedFolder {
+                    id,
+                    path: old_root.clone(),
+                    online: true,
+                },
+                old_path: old_root,
+                moved_thumbs: Vec::new(),
+                changed: false,
+            });
+        }
+
+        let root_name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&new_root_str)
+            .to_owned();
+
+        struct FolderUpdate {
+            id: i64,
+            path: String,
+            name: Option<String>,
+            alias: Option<String>,
+            is_root: bool,
+        }
+
+        // Collect all folder rows belonging to this watched root and compute their rebased paths.
+        let folder_updates: Vec<FolderUpdate> = {
+            let mut stmt =
+                tx.prepare("SELECT id, path, alias FROM folders WHERE watched_id = ?1")?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .filter_map(|(fid, fpath, alias)| {
+                    let rebased = rebase_path(&fpath, &old_root, &canonical)?;
+                    let is_root = rebased == new_root_str;
+                    let name = is_root.then(|| root_name.clone());
+                    let alias = if is_root {
+                        alias.filter(|a| !repeats_name(a, &root_name))
+                    } else {
+                        alias
+                    };
+                    Some(FolderUpdate {
+                        id: fid,
+                        path: rebased,
+                        name,
+                        alias,
+                        is_root,
+                    })
+                })
+                .collect()
+        };
+
+        // Collect all item rows belonging to this watched root and compute their rebased paths
+        // and before/after thumbnail keys.
+        let mut item_updates: Vec<(i64, String)> = Vec::new();
+        let mut moved_thumbs: Vec<(u64, u64)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT i.id, i.path, i.size, i.mtime_ms, i.edit_turns, i.edit_crop
+                 FROM items i JOIN folders f ON f.id = i.folder_id
+                 WHERE f.watched_id = ?1",
+            )?;
+            let mut rows = stmt.query(params![id])?;
+            while let Some(r) = rows.next()? {
+                let item_id: i64 = r.get(0)?;
+                let item_path: String = r.get(1)?;
+                let size: i64 = r.get(2)?;
+                let mtime_ms: i64 = r.get(3)?;
+                let turns: i64 = r.get(4)?;
+                let crop: Option<i64> = r.get(5)?;
+                if let Some(rebased) = rebase_path(&item_path, &old_root, &canonical)
+                    && rebased != item_path
+                {
+                    let edit = Edit::new(turns as u8, crop.map(Crop::from_db)).unwrap_or_default();
+                    let old_key = edit.thumb_key(fingerprint(&item_path, size, mtime_ms));
+                    let new_key = edit.thumb_key(fingerprint(&rebased, size, mtime_ms));
+                    moved_thumbs.push((old_key, new_key));
+                    item_updates.push((item_id, rebased));
+                }
+            }
+        }
+
+        // Update watched_folders first.
+        tx.execute(
+            "UPDATE watched_folders SET path = ?2, online = 1 WHERE id = ?1",
+            params![id, new_root_str],
+        )?;
+
+        // Two-pass updates on UNIQUE(path) columns avoid transient collisions when relocating
+        // between overlapping old/new paths (for example a parent/child move or case-only change).
+        if !folder_updates.is_empty() {
+            let mut park = tx.prepare_cached("UPDATE folders SET path = ?2 WHERE id = ?1")?;
+            for upd in &folder_updates {
+                park.execute(params![upd.id, format!("\0relocate\0{}", upd.id)])?;
+            }
+            drop(park);
+            let mut set_root = tx.prepare_cached(
+                "UPDATE folders SET path = ?2, sort_key = ?3, name = ?4, alias = ?5 WHERE id = ?1",
+            )?;
+            let mut set_child =
+                tx.prepare_cached("UPDATE folders SET path = ?2, sort_key = ?3 WHERE id = ?1")?;
+            for upd in &folder_updates {
+                let key = sort_key(&upd.path);
+                if upd.is_root {
+                    set_root.execute(params![
+                        upd.id,
+                        &upd.path,
+                        key,
+                        upd.name.as_deref().unwrap_or(&root_name),
+                        &upd.alias
+                    ])?;
+                } else {
+                    set_child.execute(params![upd.id, &upd.path, key])?;
+                }
+            }
+        }
+
+        if !item_updates.is_empty() {
+            let mut park = tx.prepare_cached("UPDATE items SET path = ?2 WHERE id = ?1")?;
+            for (item_id, _) in &item_updates {
+                park.execute(params![item_id, format!("\0relocate\0{item_id}")])?;
+            }
+            drop(park);
+            let mut set_item = tx.prepare_cached(
+                "UPDATE items SET path = ?2, thumb_state = 0, thumb_error = NULL WHERE id = ?1",
+            )?;
+            for (item_id, rebased) in &item_updates {
+                set_item.execute(params![item_id, rebased])?;
+            }
+            super::settings::bump_thumb_gc_epoch(&tx)?;
+        }
+
+        tx.commit()?;
+        Ok(RelocatedFolder {
+            watched: WatchedFolder {
+                id,
+                path: new_root_str,
+                online: true,
+            },
+            old_path: old_root,
+            moved_thumbs,
+            changed: true,
+        })
     }
 }
 
@@ -378,6 +610,26 @@ fn delete_until_stable(mut delete: impl FnMut() -> rusqlite::Result<usize>) -> R
         }
         total += removed;
     }
+}
+
+/// Replaces a leading `old_root` in `path` with `new_root`, normalising either `/` or `\`
+/// separators in the relative tail so a library copied across OSes relocates cleanly.
+/// Returns `None` when `path` does not sit at or under `old_root`.
+pub(crate) fn rebase_path(path: &str, old_root: &str, new_root: &Path) -> Option<String> {
+    let old_trimmed = old_root.trim_end_matches(['/', '\\']);
+    let rel = if old_trimmed.is_empty() {
+        path.strip_prefix(['/', '\\']).unwrap_or(path)
+    } else if path == old_trimmed || path == old_root {
+        ""
+    } else {
+        let rest = path.strip_prefix(old_trimmed)?;
+        rest.strip_prefix(['/', '\\'])?
+    };
+    let mut out = new_root.to_path_buf();
+    for segment in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        out.push(segment);
+    }
+    out.to_str().map(str::to_owned)
 }
 
 /// Case-insensitive key whose byte order is depth-first tree order: separators map to
@@ -829,5 +1081,191 @@ mod tests {
         let before = lib.folders().unwrap();
         assert!(!lib.inherit_folder_flags(here, gone).unwrap());
         assert_eq!(lib.folders().unwrap(), before);
+    }
+
+    #[test]
+    fn rebase_path_handles_same_and_cross_os_roots() {
+        let target = Path::new("/mnt/drive/Photos");
+        assert_eq!(
+            rebase_path("/old/Photos", "/old/Photos", target).as_deref(),
+            Some("/mnt/drive/Photos")
+        );
+        assert_eq!(
+            rebase_path("/old/Photos/2024/a.jpg", "/old/Photos", target),
+            Some(
+                target
+                    .join("2024")
+                    .join("a.jpg")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        // Must not match a sibling whose name starts with the same prefix.
+        assert_eq!(
+            rebase_path("/old/Photos2/a.jpg", "/old/Photos", target),
+            None
+        );
+        // Cross-OS: Windows root into POSIX target.
+        assert_eq!(
+            rebase_path(
+                r"C:\Users\Alice\Photos\2024\trip\a.jpg",
+                r"C:\Users\Alice\Photos",
+                target
+            ),
+            Some(
+                target
+                    .join("2024")
+                    .join("trip")
+                    .join("a.jpg")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        // Drive root / filesystem root edge cases.
+        assert_eq!(
+            rebase_path(r"C:\a.jpg", r"C:\", target),
+            Some(target.join("a.jpg").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            rebase_path("/a/b.jpg", "/", target),
+            Some(
+                target
+                    .join("a")
+                    .join("b.jpg")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn relocate_rewrites_paths_and_preserves_metadata_and_ids() {
+        let (dir, lib) = temp_library();
+        let dests = dirs(dir.path(), &["new_root"]);
+        let new_root = &dests[0];
+
+        // Seed an offline watched folder whose path is from another machine (Windows style).
+        let w = watch(&lib, r"C:\Users\Alice\Pictures");
+        lib.set_watched_online(w.id, false).unwrap();
+        let root_f = lib
+            .upsert_folder(w.id, None, r"C:\Users\Alice\Pictures", 1)
+            .unwrap();
+        let sub_f = lib
+            .upsert_folder(w.id, Some(root_f), r"C:\Users\Alice\Pictures\2024", 1)
+            .unwrap();
+        lib.set_folder_alias(root_f, Some("new_root")).unwrap();
+        lib.set_folder_alias(sub_f, Some("Holiday")).unwrap();
+        lib.set_folder_hidden(sub_f, true).unwrap();
+        lib.set_last_folder(sub_f).unwrap();
+
+        let ids = lib
+            .insert_items(&[
+                new_item(root_f, r"C:\Users\Alice\Pictures\a.jpg", 10),
+                new_item(sub_f, r"C:\Users\Alice\Pictures\2024\b.jpg", 20),
+            ])
+            .unwrap();
+        let album = lib.create_album("Keep", 1).unwrap();
+        lib.add_to_album(album.id, &ids, 1).unwrap();
+        lib.add_item_tag(ids[0], "summer").unwrap();
+        let edit = Edit::new(1, None).unwrap();
+        lib.set_item_edit(ids[0], edit).unwrap();
+
+        let old_key_0 = lib.item(ids[0]).unwrap().unwrap().thumb_key();
+        let old_key_1 = lib.item(ids[1]).unwrap().unwrap().thumb_key();
+
+        let relocated = lib.relocate_watched_folder(w.id, new_root, &[]).unwrap();
+        assert!(relocated.changed);
+        assert_eq!(relocated.old_path, r"C:\Users\Alice\Pictures");
+        assert_eq!(Path::new(&relocated.watched.path), new_root.as_path());
+        assert!(relocated.watched.online);
+
+        // Folder rows keep their ids, aliases (except root alias matching new dir name), and hidden flag.
+        let folders = lib.folders().unwrap();
+        let rf = folders.iter().find(|f| f.id == root_f).unwrap();
+        let sf = folders.iter().find(|f| f.id == sub_f).unwrap();
+        assert_eq!(Path::new(&rf.path), new_root.as_path());
+        assert_eq!(rf.name, "new_root");
+        assert_eq!(
+            rf.alias, None,
+            "alias equal to the new root name is cleared"
+        );
+        assert_eq!(Path::new(&sf.path), new_root.join("2024").as_path());
+        assert_eq!(sf.alias.as_deref(), Some("Holiday"));
+        assert!(sf.hidden);
+        assert_eq!(lib.last_folder().unwrap(), Some(sub_f));
+
+        // Items keep their ids, albums, user tags, edits, and report accurate before/after thumb keys.
+        let item0 = lib.item(ids[0]).unwrap().unwrap();
+        let item1 = lib.item(ids[1]).unwrap().unwrap();
+        assert_eq!(Path::new(&item0.path), new_root.join("a.jpg").as_path());
+        assert_eq!(
+            Path::new(&item1.path),
+            new_root.join("2024").join("b.jpg").as_path()
+        );
+        assert_eq!(item0.edit, edit);
+        assert_eq!(item0.thumb_state, crate::media::ThumbState::Pending);
+        assert_eq!(lib.item_albums(ids[0]).unwrap(), vec![album.id]);
+        assert_eq!(lib.item_tags(ids[0]).unwrap(), vec!["summer"]);
+        assert_eq!(
+            relocated.moved_thumbs,
+            vec![
+                (old_key_0, item0.thumb_key()),
+                (old_key_1, item1.thumb_key())
+            ]
+        );
+    }
+
+    #[test]
+    fn relocate_handles_nested_and_noop_and_rejects_invalid_targets() {
+        let (dir, lib) = temp_library();
+        let d = dirs(dir.path(), &["a/sub", "other", "cache"]);
+        let a = d[0].parent().unwrap().to_path_buf();
+        let other = &d[1];
+        let cache = &d[2];
+
+        let wa = lib.add_watched_folder(&a, &[]).unwrap();
+        let _wother = lib.add_watched_folder(other, &[]).unwrap();
+        let rf = lib
+            .upsert_folder(wa.id, None, a.to_str().unwrap(), 1)
+            .unwrap();
+        let sf = lib
+            .upsert_folder(wa.id, Some(rf), d[0].to_str().unwrap(), 1)
+            .unwrap();
+        lib.insert_items(&[new_item(sf, d[0].join("x.jpg").to_str().unwrap(), 1)])
+            .unwrap();
+
+        // Missing folder, file, excluded, overlap with another watched folder, unknown id.
+        assert!(matches!(
+            lib.relocate_watched_folder(wa.id, &dir.path().join("nope"), &[]),
+            Err(Error::FolderNotFound(_))
+        ));
+        let file = dir.path().join("f.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(matches!(
+            lib.relocate_watched_folder(wa.id, &file, &[]),
+            Err(Error::NotAFolder(_))
+        ));
+        assert!(matches!(
+            lib.relocate_watched_folder(wa.id, cache, std::slice::from_ref(cache)),
+            Err(Error::FolderExcluded { .. })
+        ));
+        assert!(matches!(
+            lib.relocate_watched_folder(wa.id, other, &[]),
+            Err(Error::FolderOverlap { .. })
+        ));
+        assert!(matches!(
+            lib.relocate_watched_folder(999_999, &a, &[]),
+            Err(Error::NotFound(999_999))
+        ));
+
+        // Same path is a no-op.
+        let noop = lib.relocate_watched_folder(wa.id, &a, &[]).unwrap();
+        assert!(!noop.changed);
+        assert!(noop.moved_thumbs.is_empty());
+
+        // Relocating into a child of the old path must not trip UNIQUE(path).
+        let nested = lib.relocate_watched_folder(wa.id, &d[0], &[]).unwrap();
+        assert!(nested.changed);
+        assert_eq!(Path::new(&nested.watched.path), d[0].as_path());
     }
 }

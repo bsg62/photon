@@ -607,6 +607,16 @@ mod tests {
         assert!(lib.thumb_gc_due(1_000, WEEK).unwrap().is_some(), "a move");
         settle(&lib);
 
+        let moved_to = _dir.path().join("relocated");
+        std::fs::create_dir_all(&moved_to).unwrap();
+        lib.relocate_watched_folder(watched, &moved_to, &[])
+            .unwrap();
+        assert!(
+            lib.thumb_gc_due(1_000, WEEK).unwrap().is_some(),
+            "relocating a watched folder"
+        );
+        settle(&lib);
+
         lib.remove_watched_folder(watched).unwrap();
         assert!(
             lib.thumb_gc_due(1_000, WEEK).unwrap().is_some(),
