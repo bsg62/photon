@@ -23,7 +23,7 @@ use crate::{
 use jiff::tz::TimeZone;
 use photon_core::{
     grid::{FolderTally, GridView},
-    library::{AlbumSummary, Folder, Person, SavedSearch, TagCount},
+    library::{AlbumSummary, Folder, Gear, Person, SavedSearch, TagCount},
     sort::Sort,
 };
 use std::{collections::HashMap, ops::Range};
@@ -170,6 +170,8 @@ pub struct Collections {
     /// Groups of faces waiting for a name.
     pub to_name: usize,
     pub tags: Vec<TagCount>,
+    /// Every distinct camera and lens in the visible library, for search autocomplete.
+    pub gear: Gear,
 }
 
 /// What the application holds of the library for the list: the collections and the folder
@@ -325,6 +327,7 @@ fn entries(sources: &Sources<'_>) -> Vec<Entry> {
         people,
         to_name,
         tags,
+        gear: _,
     } = sources.held.collections();
     let open = sources.open;
 
@@ -630,6 +633,7 @@ mod tests {
             }],
             to_name: 0,
             tags: vec![tag("coast", 5), tag("put away", 0), tag("lake", 2)],
+            gear: Default::default(),
         }
     }
 

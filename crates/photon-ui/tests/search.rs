@@ -308,3 +308,57 @@ fn the_arrow_keys_move_the_caret_in_the_box_and_the_keyboard_stays() {
     typed(&mut driver, &mut harness, "y");
     assert_eq!(harness.state().search_text(), "abxcy");
 }
+
+#[test]
+fn search_autocomplete_completes_prefixes_and_library_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 50, 5, 0);
+    {
+        let lib = Library::open(&library.dirs().db_path).unwrap();
+        let ids: Vec<i64> = lib
+            .entries_for(GridView::All, "")
+            .unwrap()
+            .into_iter()
+            .take(3)
+            .map(|e| e.id)
+            .collect();
+        for id in ids {
+            lib.add_item_tag(id, "summer hike").unwrap();
+        }
+    }
+    let (mut harness, mut driver) = opened(&library, 50);
+    driver.until(&mut harness, "the tag read", |app| {
+        app.collections().tags.len() == 1
+    });
+    driver.settle(&mut harness);
+
+    // Partial prefix `ta` offers `tag:`, and Tab completes it without leaving the box.
+    find(&mut driver, &mut harness);
+    typed(&mut driver, &mut harness, "ta");
+    assert!(harness.query_by_label("tag:").is_some());
+    harness.key_press_modifiers(Modifiers::NONE, Key::Tab);
+    driver.act(&mut harness);
+    assert_eq!(harness.state().search_text(), "tag:");
+    // Immediately offers the library's tag value; ArrowDown + Enter accepts & quotes it.
+    assert!(harness.query_by_label("summer hike").is_some());
+    harness.key_press_modifiers(Modifiers::NONE, Key::ArrowDown);
+    driver.act(&mut harness);
+    harness.key_press_modifiers(Modifiers::NONE, Key::Enter);
+    driver.act(&mut harness);
+    assert_eq!(harness.state().search_text(), "tag:\"summer hike\" ");
+    shown(
+        &mut driver,
+        &mut harness,
+        &Place::search("tag:\"summer hike\" "),
+    );
+    assert_eq!(harness.state().photos(), 3);
+
+    // Escape dismisses autocomplete without clearing the search; a second Escape clears it.
+    typed(&mut driver, &mut harness, "is:st");
+    assert!(harness.query_by_label("is:starred").is_some());
+    escape(&mut driver, &mut harness);
+    assert!(harness.query_by_label("is:starred").is_none());
+    assert_eq!(harness.state().search_text(), "tag:\"summer hike\" is:st");
+    escape(&mut driver, &mut harness);
+    assert_eq!(harness.state().search_text(), "");
+}

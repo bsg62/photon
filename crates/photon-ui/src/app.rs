@@ -38,6 +38,7 @@ use crate::{
     scans::Scans,
     search_bar::{SearchAction, SearchBarData},
     search_box::{SearchBox, saved_search_for},
+    search_complete::CompleteSources,
     selection::Selection,
     settings::{self, Section},
     shell::{Action, Shell, ShellData},
@@ -238,6 +239,10 @@ pub struct App {
     /// answered: until the list is read after that answer their rows offer nothing
     /// (`FolderRow::going`).
     removing: Vec<(i64, bool)>,
+    /// Watched ids whose relocation is under way.
+    relocating: Vec<i64>,
+    /// How many selected photos were being dragged toward sidebar albums in the last frame.
+    dragging_photos: Option<usize>,
     /// Compare, while it is open.
     compare: Option<Comparing>,
     /// Compare, its photos read, to be put up at the end of the frame.
@@ -1148,6 +1153,7 @@ impl App {
                             to_name: usize::try_from(commands::people_to_name(&engine)?)
                                 .unwrap_or(0),
                             tags: commands::list_tags(&engine)?,
+                            gear: commands::list_gear(&engine)?,
                         })
                     };
                     read()
@@ -1422,6 +1428,8 @@ impl App {
             face_count,
             settings_opened: 0,
             removing: Vec::new(),
+            relocating: Vec::new(),
+            dragging_photos: None,
             settings_lists,
             adding_check,
             stats_read,
@@ -2365,13 +2373,17 @@ impl App {
         }
     }
 
-    /// Whether Settings' field for a folder to add is on screen and takes a path: shown -
-    /// it stays open when another section is shown, and a drop then went into a field
-    /// nobody could see - and not adding one already, when it takes nothing.
+    /// Whether Settings' field for a folder to add or relocate is on screen and takes a path:
+    /// shown - it stays open when another section is shown, and a drop then went into a field
+    /// nobody could see - and not busy already, when it takes nothing.
     fn add_field_shown(&self) -> bool {
         matches!(&self.dialog, Some(Dialog::Settings(settings))
             if settings.section == Section::Folders
-                && settings.adding.as_ref().is_some_and(|adding| !adding.busy()))
+                && (settings.adding.as_ref().is_some_and(|adding| !adding.busy())
+                    || settings
+                        .relocating
+                        .as_ref()
+                        .is_some_and(|(_, field)| !field.busy())))
     }
 
     /// What was dropped on the window. Under the export's dialog the first path is its
@@ -2389,17 +2401,24 @@ impl App {
             }
             return;
         }
-        // Under Settings' field for a folder to add, the first path is put in the field,
-        // to be added as a typed one is: the field is asking for a folder, and that is
-        // what the drop answers.
+        // Under Settings' field for a folder to add or relocate, the first path is put in
+        // the field, to be applied as a typed one is: the field is asking for a folder,
+        // and that is what the drop answers.
         if self.add_field_shown()
             && let Some(Dialog::Settings(settings)) = &mut self.dialog
-            && let Some(adding) = &mut settings.adding
         {
-            if let Some(ask) = adding.type_in(first.clone()) {
-                self.adding_check.ask(ask);
+            if let Some(adding) = &mut settings.adding {
+                if let Some(ask) = adding.type_in(first.clone()) {
+                    self.adding_check.ask(ask);
+                }
+                return;
             }
-            return;
+            if let Some((_, field)) = &mut settings.relocating {
+                if let Some(ask) = field.type_in(first.clone()) {
+                    self.adding_check.ask(ask);
+                }
+                return;
+            }
         }
         self.write(Write::Watch { paths });
     }
@@ -5099,7 +5118,11 @@ impl eframe::App for App {
         // in the search box under a band, where the box then answered the Escape meant
         // for the band, and Ctrl+B built the rows again under its corner. Escape goes
         // with the rest: the band reads it from the key being down, not from its event.
-        if self.last.as_ref().is_some_and(|frame| frame.banding) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|frame| frame.banding || frame.dragging.is_some())
+        {
             ui.input_mut(|input| {
                 input.events.retain(|event| match event {
                     egui::Event::Key { pressed, .. } => !*pressed,
@@ -5314,6 +5337,13 @@ impl eframe::App for App {
         // Before the grid's data borrows the index: it remembers whether it drew the band.
         let foot = self.foot_shown();
         let offline = crate::grid::view::offline_folders(self.held.folders(), &self.watched);
+        let can_drag_photos = !self.layout.sidebar_hidden
+            && self
+                .held
+                .collections()
+                .albums
+                .iter()
+                .any(|album| !album.picasa);
         let data = GridData {
             layout_gen: self.layout_gen,
             index: &self.index,
@@ -5329,6 +5359,7 @@ impl eframe::App for App {
             animations: self.animations,
             glide_from: glide_from.as_deref(),
             hollow: self.hollow(),
+            can_drag_photos,
         };
         // The entry marked as the view is where the user is going; the folders listed
         // and the line an empty view shows are of the grid that is on screen.
@@ -5360,7 +5391,8 @@ impl eframe::App for App {
             let wait = Duration::from_secs_f64(((at - now) / 1000.0).max(0.0));
             ui.ctx().request_repaint_after(wait);
         }
-        let searches = &self.held.collections().searches;
+        let collections = self.held.collections();
+        let searches = &collections.searches;
         let saved_as =
             saved_search_for(searches, &self.search.text).map(|saved| saved.name.clone());
         let shell = ShellData {
@@ -5376,6 +5408,14 @@ impl eframe::App for App {
                 saved_as: saved_as.as_deref(),
                 can_save: self.search.can_save(searches),
                 in_search: self.nav.target().view == View::Search,
+                complete: CompleteSources {
+                    tags: &collections.tags,
+                    people: &collections.people,
+                    albums: &collections.albums,
+                    folders: Some(self.held.folders()),
+                    cameras: &collections.gear.cameras,
+                    lenses: &collections.gear.lenses,
+                },
             },
             sort: self.nav.sort_target(),
             size: self.size,
@@ -5389,6 +5429,7 @@ impl eframe::App for App {
             foot: foot.as_deref().filter(|_| self.page.is_none()),
             toasts,
             animations: self.animations,
+            dragging_photos: self.dragging_photos,
         };
         let (view, thumbs, selection) = (&mut self.view, &mut self.thumbs, &mut self.selection);
         let progress = self.scans.faces_line();
@@ -5444,15 +5485,103 @@ impl eframe::App for App {
             self.act(action, now);
         }
         // What the grid's own input asked that is this side's to do.
-        let (menu, header_menu, asked, open) =
-            (output.as_ref()).map_or((None, None, Vec::new(), None), |output| {
+        let (menu, header_menu, asked, open, dragging, dropped) =
+            (output.as_ref()).map_or((None, None, Vec::new(), None, None, None), |output| {
                 (
                     output.menu,
                     output.header_menu,
                     output.asked.clone(),
                     output.open,
+                    output.dragging,
+                    output.dropped.clone(),
                 )
             });
+        self.dragging_photos = dragging.map(|(count, _)| count);
+        if let Some((ids, at)) = dropped
+            && !under_dialog
+            && !ids.is_empty()
+            && let Some(album) = self.shell.drop_album_at(at)
+        {
+            let count = ids.len();
+            let name = self
+                .held
+                .collections()
+                .albums
+                .iter()
+                .find(|a| a.id == album && !a.picasa)
+                .map(|a| a.name.clone());
+            if let Some(name) = name {
+                self.write(Write::AlbumAdd { album, ids });
+                let label = if count == 1 {
+                    format!("Added photo to “{name}”")
+                } else {
+                    format!(
+                        "Added {} photos to “{name}”",
+                        crate::grid::labels::grouped(count)
+                    )
+                };
+                self.toasts.done(label, now);
+            }
+        }
+        if let Some((count, pointer)) = dragging
+            && !under_dialog
+        {
+            let target_name = self.shell.drop_album_at(pointer).and_then(|id| {
+                self.held
+                    .collections()
+                    .albums
+                    .iter()
+                    .find(|a| a.id == id && !a.picasa)
+                    .map(|a| a.name.as_str())
+            });
+            let label = match (count, target_name) {
+                (1, Some(name)) => format!("Add photo to “{name}”"),
+                (n, Some(name)) => {
+                    format!("Add {} photos to “{name}”", crate::grid::labels::grouped(n))
+                }
+                (1, None) => "1 photo".to_owned(),
+                (n, None) => format!("{} photos", crate::grid::labels::grouped(n)),
+            };
+            let pal = crate::theme::apply::palette(ui.ctx());
+            let border = if target_name.is_some() {
+                pal.accent
+            } else {
+                pal.line
+            };
+            if target_name.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            egui::Area::new(egui::Id::new("photo-drag-pill"))
+                .order(egui::Order::Tooltip)
+                .fade_in(false)
+                .interactable(false)
+                .fixed_pos(pointer + egui::vec2(14.0, 14.0))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(crate::theme::apply::color(pal.raised))
+                        .stroke(egui::Stroke::new(1.5, crate::theme::apply::color(border)))
+                        .corner_radius(crate::theme::tokens::R[2])
+                        .shadow(egui::epaint::Shadow {
+                            offset: [
+                                crate::theme::tokens::SHADOW_MENU.x as i8,
+                                crate::theme::tokens::SHADOW_MENU.y as i8,
+                            ],
+                            blur: crate::theme::tokens::SHADOW_MENU.blur as u8,
+                            spread: 0,
+                            color: crate::theme::apply::color(
+                                crate::theme::tokens::SHADOW_MENU.ink,
+                            ),
+                        })
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .font(crate::theme::fonts::regular(crate::theme::tokens::T[2]))
+                                    .color(crate::theme::apply::color(pal.text)),
+                            );
+                        });
+                });
+        }
         if let Some(at) = menu {
             self.open_menu(ui.ctx(), at, MenuOf::Selection);
         }
@@ -5521,7 +5650,10 @@ impl eframe::App for App {
             && self.menu.is_none()
             && self.dialog.is_none()
             && self.page.is_none();
-        let banding = self.last.as_ref().is_some_and(|frame| frame.banding);
+        let banding = self
+            .last
+            .as_ref()
+            .is_some_and(|frame| frame.banding || frame.dragging.is_some());
         if let Some(landed) = self.compare_landed.take()
             && free
             && !banding

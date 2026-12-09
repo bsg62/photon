@@ -253,6 +253,17 @@ pub enum Asked {
         id: i64,
         path: String,
     },
+    /// "Relocate…" on a folder's row: the system's picker, or the inline field where no
+    /// picker opens.
+    RelocateOpen(i64),
+    /// "Choose…" beside the relocate field: the system's folder picker.
+    RelocateChoose,
+    /// What the relocate field holds now.
+    RelocatePath(String),
+    /// The relocate path that has passed is to be applied: Enter, or "Relocate".
+    RelocateSend,
+    /// The relocate field closes: Escape while it has the keyboard, or its Cancel.
+    RelocateClose,
     /// "Add folder…": the system's picker, the folder chosen watched; the field a path is
     /// typed in where no picker opens.
     AddOpen,
@@ -362,6 +373,8 @@ pub struct Settings {
     pub renamer: Renamer,
     /// The field a folder to add is typed in, while it is open.
     pub adding: Option<Adding>,
+    /// The watched folder being relocated through an inline path field, while it is open.
+    pub relocating: Option<(i64, Adding)>,
     /// The changes made to keywords so far, and each watched folder's count of photos:
     /// read as the dialog opens and at every change of the library's data. None until
     /// read.
@@ -391,6 +404,7 @@ impl Settings {
             filter: String::new(),
             renamer: Renamer::default(),
             adding: None,
+            relocating: None,
             rules: None,
             counts: HashMap::new(),
             memory: None,

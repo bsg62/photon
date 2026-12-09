@@ -9,7 +9,9 @@
 
 use crate::{
     icons::Icon,
+    search_complete::{CompleteSources, Completions, suggest},
     search_help::{HelpGroup, SEARCH_HELP, insert_term},
+    text::paint_line,
     theme::{
         apply::{color, palette},
         fonts,
@@ -51,6 +53,8 @@ pub struct SearchBarData<'a> {
     pub can_save: bool,
     /// Whether the user is in a search, or on their way to one.
     pub in_search: bool,
+    /// Library data used to offer autocomplete suggestions while typing.
+    pub complete: CompleteSources<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,17 @@ pub struct SearchBar {
     /// the panel's term that had it when the panel was last drawn.
     had_keys: bool,
     term_keys: Option<Id>,
+    /// Whether the autocomplete popup was shown in the previous frame (keeps `EventFilter::tab`
+    /// claiming Tab and lets clicks on a suggestion land before focus leaves the box).
+    complete_open: bool,
+    /// Where the autocomplete popup was last drawn, for click-inside / click-outside checks.
+    complete_panel: Option<Rect>,
+    /// Highlighted suggestion row chosen with Up/Down arrows (`None` until the user steps into
+    /// the list, so plain Enter still moves focus to the grid).
+    complete_idx: Option<usize>,
+    /// Exact query text for which the user dismissed autocomplete with Escape or outside click;
+    /// cleared as soon as the text changes.
+    dismissed_for: Option<String>,
 }
 
 /// The field's own name to egui: where the keyboard is, and the caret.
@@ -166,6 +181,53 @@ impl SearchBar {
         // Tab stops at the line, once.
         let around = ui.interact(field, ui.id().with("search-field"), Sense::CLICK);
         let escape = ui.input(|input| input.key_pressed(Key::Escape));
+
+        // Check keyboard navigation for the autocomplete popup before `TextEdit` consumes keys.
+        let prev_cursor = egui::TextEdit::load_state(ui.ctx(), id)
+            .and_then(|s| s.cursor.char_range())
+            .map_or_else(|| text.chars().count(), |r| r.primary.index.into());
+        let pre_completions =
+            if had_focus && !self.help && self.dismissed_for.as_deref() != Some(text.as_str()) {
+                suggest(text, prev_cursor, data.complete)
+            } else {
+                Completions::default()
+            };
+        if pre_completions.is_empty() {
+            self.complete_idx = None;
+        } else if let Some(idx) = self.complete_idx
+            && idx >= pre_completions.items.len()
+        {
+            self.complete_idx = Some(pre_completions.items.len() - 1);
+        }
+        let mut accepted_by_key: Option<(String, usize)> = None;
+        let mut dismissed_complete = false;
+        if had_focus && !pre_completions.is_empty() {
+            let len = pre_completions.items.len();
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                self.complete_idx = Some(match self.complete_idx {
+                    None => 0,
+                    Some(i) => (i + 1) % len,
+                });
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                self.complete_idx = Some(match self.complete_idx {
+                    None | Some(0) => len - 1,
+                    Some(i) => i - 1,
+                });
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                let pick = self.complete_idx.unwrap_or(0);
+                accepted_by_key = pre_completions.apply(text, pick);
+            } else if let Some(pick) = self.complete_idx
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            {
+                accepted_by_key = pre_completions.apply(text, pick);
+            } else if escape {
+                ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                self.dismissed_for = Some(text.clone());
+                self.complete_idx = None;
+                dismissed_complete = true;
+            }
+        }
+        let claim_tab = self.complete_open && !pre_completions.is_empty();
         let output = ui
             .scope_builder(UiBuilder::new().max_rect(edit_rect), |ui| {
                 // Cut at the buttons, and not at the line's own height: a letter's tail
@@ -185,7 +247,7 @@ impl SearchBar {
                         escape: true,
                         horizontal_arrows: true,
                         vertical_arrows: true,
-                        tab: false,
+                        tab: claim_tab,
                     })
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
@@ -200,7 +262,21 @@ impl SearchBar {
             .response
             .widget_info(|| WidgetInfo::text_edit(true, "", text.as_str(), FIELD_LABEL));
         if output.response.changed() {
+            self.dismissed_for = None;
+            self.complete_idx = None;
             actions.push(SearchAction::Typed);
+        }
+        if let Some((completed, cursor)) = accepted_by_key {
+            *text = completed;
+            self.dismissed_for = None;
+            self.complete_idx = None;
+            actions.push(SearchAction::Typed);
+            ui.memory_mut(|memory| memory.request_focus(id));
+            let mut state = output.state.clone();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(cursor))));
+            state.store(ui.ctx(), id);
         }
         if select {
             // Ctrl+F and `/`: the caret in the box with what it holds selected, so that
@@ -219,20 +295,24 @@ impl SearchBar {
         // search has nothing: clearing sends the empty query, which is All photos, and
         // would throw the user out of Starred with a key that cleared nothing. There the
         // key only leaves the box, which egui's field does by itself.
-        if escape && (self.help || had_focus) {
-            // The key is the box's, and nothing drawn after it hears it: the grid would
-            // take it for its own, and clear the selection with the key that left the box.
-            ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
-        }
-        if escape && self.help {
-            self.help = false;
-        } else if escape && had_focus && (!text.is_empty() || data.in_search) {
-            text.clear();
-            actions.push(SearchAction::Clear);
-        } else if escape && had_focus {
-            // Nothing to clear: the second Escape of two, or a box opened by mistake.
-            // The way out of it without the mouse.
-            ui.memory_mut(|memory| memory.surrender_focus(id));
+        if !dismissed_complete {
+            if escape && (self.help || had_focus) {
+                // The key is the box's, and nothing drawn after it hears it: the grid would
+                // take it for its own, and clear the selection with the key that left the box.
+                ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            }
+            if escape && self.help {
+                self.help = false;
+            } else if escape && had_focus && (!text.is_empty() || data.in_search) {
+                text.clear();
+                self.dismissed_for = None;
+                self.complete_idx = None;
+                actions.push(SearchAction::Clear);
+            } else if escape && had_focus {
+                // Nothing to clear: the second Escape of two, or a box opened by mistake.
+                // The way out of it without the mouse.
+                ui.memory_mut(|memory| memory.surrender_focus(id));
+            }
         }
         // Enter moves on to the results, where the arrow keys are, and the panel goes
         // with the box: left open it lay over the photos.
@@ -332,12 +412,16 @@ impl SearchBar {
             }
         }
         if self.help {
+            self.complete_open = false;
+            self.complete_panel = None;
             if let Some(term) = self.panel(ui, field, palette) {
                 // A term clicked goes into the box as though it had been typed there.
                 // Then the caret, after it: a prefix like `camera:` is half a term, and
                 // the rest is the user's to type.
                 *text = insert_term(text, term);
                 self.help = false;
+                self.dismissed_for = None;
+                self.complete_idx = None;
                 actions.push(SearchAction::Typed);
                 ui.memory_mut(|memory| memory.request_focus(id));
                 let mut state = output.state;
@@ -348,6 +432,62 @@ impl SearchBar {
         } else {
             self.panel = None;
             self.term_keys = None;
+
+            // Keep autocomplete visible for one click frame when the user clicks a row
+            // inside the popup (which momentarily moves pointer/focus off `search-box`).
+            let in_complete = self.complete_panel.is_some_and(|panel| {
+                ui.input(|i| i.pointer.interact_pos().is_some_and(|p| panel.contains(p)))
+            });
+            let has_focus = ui.memory(|m| m.has_focus(id));
+            let active = (has_focus || (self.complete_open && in_complete))
+                && self.dismissed_for.as_deref() != Some(text.as_str());
+            let cursor = output
+                .state
+                .cursor
+                .char_range()
+                .map_or_else(|| text.chars().count(), |r| r.primary.index.into());
+            let completions = if active {
+                suggest(text, cursor, data.complete)
+            } else {
+                Completions::default()
+            };
+            if !completions.is_empty() {
+                let pressed_outside = ui.input(|i| {
+                    (i.pointer.any_pressed())
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                        .is_some_and(|at| {
+                            !field.contains(at)
+                                && !self.complete_panel.is_some_and(|p| p.contains(at))
+                        })
+                });
+                if pressed_outside {
+                    self.dismissed_for = Some(text.clone());
+                    self.complete_open = false;
+                    self.complete_panel = None;
+                    self.complete_idx = None;
+                } else {
+                    self.complete_open = true;
+                    if let Some(pick) = self.complete_panel(ui, field, &completions, palette)
+                        && let Some((completed, new_cursor)) = completions.apply(text, pick)
+                    {
+                        *text = completed;
+                        self.dismissed_for = None;
+                        self.complete_idx = None;
+                        actions.push(SearchAction::Typed);
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                        let mut state = output.state;
+                        state
+                            .cursor
+                            .set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor))));
+                        state.store(ui.ctx(), id);
+                    }
+                }
+            } else {
+                self.complete_open = false;
+                self.complete_panel = None;
+                self.complete_idx = None;
+            }
         }
         actions
     }
@@ -469,6 +609,103 @@ impl SearchBar {
             });
         self.panel = Some(shown.response.rect);
         self.term_keys = keyed;
+        picked
+    }
+
+    /// The autocomplete popup directly under the search box. Answers the row index clicked.
+    fn complete_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        field: Rect,
+        completions: &Completions,
+        palette: &Palette,
+    ) -> Option<usize> {
+        let width = field.width().max(260.0);
+        let row_h = 28.0;
+        let mut picked = None;
+        let shown = egui::Area::new(Id::new("search-complete-panel"))
+            .order(Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos2(field.left(), field.bottom() + 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(color(palette.raised))
+                    .stroke(Stroke::new(1.0, color(palette.line)))
+                    .corner_radius(R[2])
+                    .shadow(Shadow {
+                        offset: [SHADOW_MENU.x as i8, SHADOW_MENU.y as i8],
+                        blur: SHADOW_MENU.blur as u8,
+                        spread: 0,
+                        color: color(SHADOW_MENU.ink),
+                    })
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        let inner_w = width - 8.0;
+                        let total_h = row_h * completions.items.len() as f32;
+                        let (area, _) =
+                            ui.allocate_exact_size(vec2(inner_w, total_h), Sense::hover());
+                        let painter = ui.painter().clone();
+                        let label_font = fonts::regular(T[2]);
+                        let detail_font = fonts::regular(T[1]);
+                        for (index, item) in completions.items.iter().enumerate() {
+                            let row = Rect::from_min_size(
+                                pos2(area.left(), area.top() + row_h * index as f32),
+                                vec2(inner_w, row_h),
+                            );
+                            let response = ui.interact(
+                                row,
+                                Id::new(("search-complete-row", index, &item.replacement)),
+                                Sense::click(),
+                            );
+                            response.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Button, true, &item.label)
+                            });
+                            let selected = self.complete_idx == Some(index);
+                            if selected {
+                                painter.rect_filled(row, R[1], color(palette.accent_soft));
+                            } else if response.hovered() {
+                                painter.rect_filled(row, R[1], color(palette.hover));
+                            }
+                            let detail_w = if let Some(detail) = &item.detail {
+                                let galley = painter.layout_no_wrap(
+                                    detail.clone(),
+                                    detail_font.clone(),
+                                    color(palette.text_dim),
+                                );
+                                let max_detail = (inner_w * 0.45).max(40.0);
+                                let w = galley.size().x.min(max_detail);
+                                let left = row.right() - S[1] - w;
+                                paint_line(
+                                    ui,
+                                    &painter,
+                                    (left, row.center().y),
+                                    w,
+                                    detail,
+                                    detail_font.clone(),
+                                    color(palette.text_dim),
+                                );
+                                w + S[1]
+                            } else {
+                                0.0
+                            };
+                            let label_left = row.left() + S[1];
+                            let label_room = (row.right() - S[1] - detail_w - label_left).max(20.0);
+                            paint_line(
+                                ui,
+                                &painter,
+                                (label_left, row.center().y),
+                                label_room,
+                                &item.label,
+                                label_font.clone(),
+                                color(palette.text),
+                            );
+                            if response.clicked() {
+                                picked = Some(index);
+                            }
+                        }
+                    });
+            });
+        self.complete_panel = Some(shown.response.rect);
         picked
     }
 }
@@ -659,6 +896,7 @@ mod tests {
                 saved_as: self.saved_as.as_deref(),
                 can_save: self.can_save,
                 in_search: self.in_search,
+                complete: CompleteSources::default(),
             };
             let (bar, text, other) = (&mut self.bar, &mut self.text, &mut self.other);
             let after = self.after;

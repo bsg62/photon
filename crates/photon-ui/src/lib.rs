@@ -60,6 +60,7 @@ pub mod scans;
 pub mod scroll_bar;
 pub mod search_bar;
 pub mod search_box;
+pub mod search_complete;
 pub mod search_help;
 pub mod select;
 pub mod select_view;
@@ -118,7 +119,7 @@ pub mod window_layout;
 #[cfg(test)]
 mod tests {
     /// The state modules, with their source.
-    const STATE_MODULES: [(&str, &str); 66] = [
+    const STATE_MODULES: [(&str, &str); 67] = [
         ("animate.rs", include_str!("animate.rs")),
         ("face_crops.rs", include_str!("face_crops.rs")),
         ("people_page.rs", include_str!("people_page.rs")),
@@ -148,6 +149,7 @@ mod tests {
         ("nav.rs", include_str!("nav.rs")),
         ("rename.rs", include_str!("rename.rs")),
         ("search_box.rs", include_str!("search_box.rs")),
+        ("search_complete.rs", include_str!("search_complete.rs")),
         ("search_help.rs", include_str!("search_help.rs")),
         ("select.rs", include_str!("select.rs")),
         ("selection.rs", include_str!("selection.rs")),

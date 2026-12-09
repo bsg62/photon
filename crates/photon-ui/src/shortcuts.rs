@@ -54,6 +54,10 @@ pub const SHORTCUTS: &[Group] = &[
             ),
             row(&[&["Enter"]], "In the search box: go to the photos"),
             row(
+                &[&["↑"], &["↓"], &["Tab"]],
+                "In the search box: pick or complete a suggestion",
+            ),
+            row(
                 &[&["Esc"]],
                 "In the search box: clear the search, or leave an empty box",
             ),

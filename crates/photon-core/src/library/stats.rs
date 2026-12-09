@@ -62,6 +62,20 @@ pub struct LensCount {
     pub count: i64,
 }
 
+/// Every distinct camera and lens in the visible library, ordered most-used first: what
+/// search autocomplete offers for `camera:` and `lens:`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gear {
+    pub cameras: Vec<CameraCount>,
+    pub lenses: Vec<LensCount>,
+}
+
+/// Every visible photo's camera and lens, shared with its plan test. Same `+` rule as
+/// [`STATS_SQL`].
+const GEAR_SQL: &str = "SELECT make, model, lens FROM items
+     WHERE +missing_since IS NULL AND hidden = 0";
+
 /// Every visible photo's contribution to the statistics, shared with its plan test. The `+`
 /// keeps it a scan in table order rather than a walk of a partial index on that predicate
 /// (`library/mod.rs`).
@@ -137,6 +151,56 @@ impl Library {
             .collect();
         Ok(stats)
     }
+
+    /// Every distinct camera and lens in the visible library, most used first. Unlike
+    /// [`stats`](Self::stats), this is not capped at [`STATS_TOP`], so search autocomplete
+    /// finds every camera and lens the user owns.
+    pub fn gear(&self) -> Result<Gear> {
+        let conn = self.reader()?;
+        let mut stmt = conn.prepare(GEAR_SQL)?;
+        let mut rows = stmt.query([])?;
+        let mut cameras = foldhash::HashMap::<String, i64>::default();
+        let mut lenses = foldhash::HashMap::<String, i64>::default();
+        let mut key = String::new();
+        while let Some(r) = rows.next()? {
+            let make = r.get_ref(0)?.as_str_or_null().unwrap_or(None);
+            let model = r.get_ref(1)?.as_str_or_null().unwrap_or(None);
+            if make.is_some() || model.is_some() {
+                key.clear();
+                key.push_str(make.unwrap_or(""));
+                key.push(KEY_SEPARATOR);
+                key.push_str(model.unwrap_or(""));
+                count(&mut cameras, &key);
+            }
+            if let Some(lens) = r.get_ref(2)?.as_str_or_null().unwrap_or(None) {
+                count(&mut lenses, lens);
+            }
+        }
+        Ok(Gear {
+            cameras: sorted_counts(cameras)
+                .into_iter()
+                .map(|(key, count)| {
+                    let (make, model) = key.split_once(KEY_SEPARATOR).unwrap_or((&key, ""));
+                    let part = |text: &str| (!text.is_empty()).then(|| text.to_string());
+                    CameraCount {
+                        make: part(make),
+                        model: part(model),
+                        count,
+                    }
+                })
+                .collect(),
+            lenses: sorted_counts(lenses)
+                .into_iter()
+                .map(|(lens, count)| LensCount { lens, count })
+                .collect(),
+        })
+    }
+}
+
+fn sorted_counts(map: foldhash::HashMap<String, i64>) -> Vec<(String, i64)> {
+    let mut all: Vec<(String, i64)> = map.into_iter().collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all
 }
 
 fn count(map: &mut foldhash::HashMap<String, i64>, name: &str) {
@@ -276,5 +340,36 @@ mod tests {
     fn the_statistics_are_read_by_a_scan_in_table_order() {
         let (_dir, lib) = temp_library();
         assert_eq!(lib.query_plan(STATS_SQL, &[]), ["SCAN items"]);
+        assert_eq!(lib.query_plan(GEAR_SQL, &[]), ["SCAN items"]);
+    }
+
+    #[test]
+    fn gear_lists_all_visible_cameras_and_lenses_uncapped() {
+        let (_dir, lib) = temp_library();
+        let (_w, folder) = seed_folder(&lib, Path::new("/p"));
+        let mut items = Vec::new();
+        for n in 0..12 {
+            let model = format!("M{n:02}");
+            let lens = format!("L{n:02}");
+            items.push(shot(
+                folder,
+                &format!("/p/{n}.jpg"),
+                2020,
+                ("Acme", &model),
+                &lens,
+            ));
+        }
+        items.push(shot(folder, "/p/hidden.jpg", 2020, ("Leica", "M6"), "Lux"));
+        let ids = lib.insert_items(&items).unwrap();
+        lib.set_hidden(&[ids[12]], true).unwrap();
+
+        let gear = lib.gear().unwrap();
+        assert_eq!(gear.cameras.len(), 12);
+        assert_eq!(gear.lenses.len(), 12);
+        assert!(
+            gear.cameras
+                .iter()
+                .all(|c| c.make.as_deref() != Some("Leica"))
+        );
     }
 }

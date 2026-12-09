@@ -149,3 +149,68 @@ fn no_key_but_escape_is_answered_while_a_band_is_held() {
     assert!(!banding(&harness));
     assert_eq!(harness.state().selected(), [ids[8]]);
 }
+
+#[test]
+fn dragging_selected_photos_onto_a_sidebar_album_adds_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 30, 0, 0);
+    let ids = photo_ids(&library);
+    let album = photon_core::library::Library::open(&library.dirs().db_path)
+        .unwrap()
+        .create_album("Favourites", 1)
+        .unwrap();
+    let (mut harness, mut driver) = opened(&library, 30);
+    driver.until(&mut harness, "the album listed in sidebar", |app| {
+        app.collections().albums.iter().any(|a| a.id == album.id)
+    });
+    driver.settle(&mut harness);
+
+    // Dragging from an unselected photo still draws a rubber band even with albums present.
+    let to = drag(&mut driver, &mut harness, 0, 1);
+    assert!(banding(&harness));
+    harness.event(button(to, false));
+    driver.act(&mut harness);
+    assert_eq!(harness.state().selected(), ids[0..=1]);
+
+    // Now drag one of the already-selected photos onto the "Favourites" row in the sidebar.
+    let album_pos = harness.get_by_label("Favourites").rect().center();
+    let from = middle(&harness, 0);
+    harness.event(egui::Event::PointerMoved(from));
+    harness.event(button(from, true));
+    harness.event(egui::Event::PointerMoved(album_pos));
+    driver.act(&mut harness);
+    assert!(!banding(&harness));
+    assert_eq!(
+        harness
+            .state()
+            .last_frame()
+            .unwrap()
+            .dragging
+            .map(|(n, _)| n),
+        Some(2)
+    );
+    // Escape cancels the drag without adding or clearing the selection.
+    harness.key_press_modifiers(Modifiers::NONE, Key::Escape);
+    driver.act(&mut harness);
+    assert_eq!(harness.state().last_frame().unwrap().dragging, None);
+    harness.event(button(album_pos, false));
+    driver.act(&mut harness);
+    assert_eq!(harness.state().selected(), ids[0..=1]);
+    assert_eq!(harness.state().collections().albums[0].count, 0);
+
+    // Drag again and release over "Favourites": both selected photos are added.
+    harness.event(egui::Event::PointerMoved(from));
+    harness.event(button(from, true));
+    harness.event(egui::Event::PointerMoved(album_pos));
+    driver.act(&mut harness);
+    harness.event(button(album_pos, false));
+    driver.act(&mut harness);
+    driver.until(&mut harness, "both photos added to Favourites", |app| {
+        app.collections()
+            .albums
+            .iter()
+            .any(|a| a.id == album.id && a.count == 2)
+    });
+    assert_eq!(harness.state().place(), Place::of(GridView::All));
+    assert_eq!(harness.state().selected(), ids[0..=1]);
+}
