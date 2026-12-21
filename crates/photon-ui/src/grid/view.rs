@@ -178,7 +178,8 @@ pub struct GridData<'a> {
     /// from, whatever else changed. None for every other grid, which glides only when
     /// its columns change under the same sections.
     pub glide_from: Option<&'a GridIndex>,
-    /// Whether the tile of `GridData::hollow` was drawn, empty.
+    /// The photo whose tile is drawn as an empty place: the viewer's photo on its way
+    /// back into it, drawn over the grid by the application, is not to be seen twice.
     pub hollow: Option<i64>,
     /// Whether dragging an already-selected photo starts a drag to sidebar albums rather
     /// than a rubber band (true while the sidebar is visible and holds editable albums).

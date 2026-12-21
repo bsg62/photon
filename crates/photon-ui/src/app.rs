@@ -5413,6 +5413,7 @@ impl eframe::App for App {
                     people: &collections.people,
                     albums: &collections.albums,
                     folders: Some(self.held.folders()),
+                    shown_folders: Some(&collections.gear.folders),
                     cameras: &collections.gear.cameras,
                     lenses: &collections.gear.lenses,
                 },

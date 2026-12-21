@@ -10,6 +10,7 @@ use crate::Result;
 use crate::media::MediaKind;
 use crate::metadata::civil_from_unix;
 use serde::Serialize;
+use std::collections::HashSet;
 
 /// How many cameras, and how many lenses, the statistics name. The list is for "what did I
 /// shoot most with", not an inventory: past the tenth a library's cameras are a tail of
@@ -62,18 +63,22 @@ pub struct LensCount {
     pub count: i64,
 }
 
-/// Every distinct camera and lens in the visible library, ordered most-used first: what
-/// search autocomplete offers for `camera:` and `lens:`.
+/// Every distinct camera and lens in the visible library, ordered most-used first, and the
+/// folders its photos are in: what search autocomplete offers for `camera:`, `lens:` and
+/// `folder:`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Gear {
     pub cameras: Vec<CameraCount>,
     pub lenses: Vec<LensCount>,
+    /// The folders that hold a visible photo themselves. A folder whose photos were hidden
+    /// one by one is not hidden, and its name is not to be offered all the same.
+    pub folders: HashSet<i64>,
 }
 
-/// Every visible photo's camera and lens, shared with its plan test. Same `+` rule as
-/// [`STATS_SQL`].
-const GEAR_SQL: &str = "SELECT make, model, lens FROM items
+/// Every visible photo's camera, lens and folder, shared with its plan test. Same `+` rule
+/// as [`STATS_SQL`].
+const GEAR_SQL: &str = "SELECT make, model, lens, folder_id FROM items
      WHERE +missing_since IS NULL AND hidden = 0";
 
 /// Every visible photo's contribution to the statistics, shared with its plan test. The `+`
@@ -161,8 +166,10 @@ impl Library {
         let mut rows = stmt.query([])?;
         let mut cameras = foldhash::HashMap::<String, i64>::default();
         let mut lenses = foldhash::HashMap::<String, i64>::default();
+        let mut folders = HashSet::new();
         let mut key = String::new();
         while let Some(r) = rows.next()? {
+            folders.insert(r.get(3)?);
             let make = r.get_ref(0)?.as_str_or_null().unwrap_or(None);
             let model = r.get_ref(1)?.as_str_or_null().unwrap_or(None);
             if make.is_some() || model.is_some() {
@@ -193,6 +200,7 @@ impl Library {
                 .into_iter()
                 .map(|(lens, count)| LensCount { lens, count })
                 .collect(),
+            folders,
         })
     }
 }

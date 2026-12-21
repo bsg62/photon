@@ -19,6 +19,8 @@ pub struct CompleteSources<'a> {
     pub people: &'a [Person],
     pub albums: &'a [AlbumSummary],
     pub folders: Option<&'a HashMap<i64, Folder>>,
+    /// The folders that hold a photo in sight: only these are named.
+    pub shown_folders: Option<&'a HashSet<i64>>,
     pub cameras: &'a [CameraCount],
     pub lenses: &'a [LensCount],
 }
@@ -214,6 +216,8 @@ fn value_suggestions(
             sources
                 .tags
                 .iter()
+                // A keyword only hidden photos carry is listed, with none, for Settings.
+                .filter(|t| t.count > 0)
                 .map(|t| (t.tag.clone(), Some(t.count.max(0) as usize))),
         ),
         "person" => ranked_values(
@@ -238,7 +242,8 @@ fn value_suggestions(
             let mut names: HashSet<String> = HashSet::new();
             let mut entries: Vec<(String, Option<usize>)> = Vec::new();
             for folder in sources.folders.into_iter().flat_map(|m| m.values()) {
-                if folder.hidden {
+                let shown = (sources.shown_folders).is_some_and(|ids| ids.contains(&folder.id));
+                if folder.hidden || !shown {
                     continue;
                 }
                 for candidate in folder.alias.iter().chain(std::iter::once(&folder.name)) {
@@ -371,6 +376,7 @@ mod tests {
         people: Vec<Person>,
         albums: Vec<AlbumSummary>,
         folders: HashMap<i64, Folder>,
+        shown_folders: HashSet<i64>,
         cameras: Vec<CameraCount>,
         lenses: Vec<LensCount>,
     }
@@ -382,6 +388,7 @@ mod tests {
                 people: &self.people,
                 albums: &self.albums,
                 folders: Some(&self.folders),
+                shown_folders: Some(&self.shown_folders),
                 cameras: &self.cameras,
                 lenses: &self.lenses,
             }
@@ -470,6 +477,7 @@ mod tests {
             people,
             albums,
             folders,
+            shown_folders: HashSet::from([1, 2]),
             cameras,
             lenses,
         }
