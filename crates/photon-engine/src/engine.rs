@@ -1600,15 +1600,35 @@ impl Engine {
 
     /// Stops any scan of `watched_id`, re-roots its folders and items to `new_path` in the
     /// library, carries cached thumbnails along, moves the OS watch, refreshes the grid, and
-    /// scans the new location.
+    /// scans the new location. Relocated to the path it has, the folder is watched and
+    /// scanned as well: that is what an offline one, its drive back, is asked for.
     pub fn relocate_folder(
         self: &Arc<Self>,
         watched_id: i64,
         new_path: &Path,
     ) -> Result<WatchedFolder> {
         self.removing.lock().insert(watched_id);
+        let interrupted = self.is_scanning(watched_id);
         let result = self.relocate_folder_inner(watched_id, new_path);
         self.removing.lock().remove(&watched_id);
+        // Only now: `start_scan` refuses a folder in `removing`, and says so to nobody.
+        match &result {
+            Ok(watched) => {
+                self.start_scan(watched.clone());
+            }
+            // Refused, the folder is as it was, except that its scan was stopped for this. A
+            // full one, whatever kind it was: it covers the others.
+            Err(_) if interrupted => {
+                let watched = self.lib.watched_folders().unwrap_or_else(|err| {
+                    tracing::warn!(%err, watched_id, "could not resume the scan of a folder");
+                    Vec::new()
+                });
+                if let Some(folder) = watched.into_iter().find(|w| w.id == watched_id) {
+                    self.start_scan(folder);
+                }
+            }
+            Err(_) => {}
+        }
         result
     }
 
@@ -1621,9 +1641,6 @@ impl Engine {
         let relocated = self
             .lib
             .relocate_watched_folder(watched_id, new_path, &self.excluded)?;
-        if !relocated.changed {
-            return Ok(relocated.watched);
-        }
         for (old_key, new_key) in &relocated.moved_thumbs {
             self.cache.rename(*old_key, *new_key);
         }
@@ -1632,8 +1649,9 @@ impl Engine {
             service.watch_removed(watched_id, Path::new(&relocated.old_path));
             service.watch_added(watched_id, Path::new(&relocated.watched.path));
         }
-        self.refresh_after_write("a folder relocation");
-        self.start_scan(relocated.watched.clone());
+        if relocated.changed {
+            self.refresh_after_write("a folder relocation");
+        }
         Ok(relocated.watched)
     }
 
@@ -6221,6 +6239,65 @@ mod tests {
             Path::new(&item.path),
             Path::new(&relocated.path).join("sub").join("a.jpg")
         );
+    }
+
+    /// The scan of the new place is started once the id is out of `removing`: asked for
+    /// before that it was refused, and nothing said so.
+    #[test]
+    fn a_relocated_folder_is_scanned_where_it_is_now() {
+        let img = jpeg(16, 16);
+        let f = fixture(&[("sub/a.jpg", &img)]);
+        let watched = f.add_photos();
+        f.settle();
+        let moved = f.dir.path().join("moved_photos");
+        std::fs::rename(&f.photos, &moved).unwrap();
+        std::fs::write(moved.join("sub").join("new.jpg"), &img).unwrap();
+
+        f.engine.relocate_folder(watched.id, &moved).unwrap();
+        f.settle();
+
+        assert_eq!(f.engine.grid().1.len(), 2, "the photo added there is found");
+    }
+
+    /// A refusal stops the folder's scan on its way to being one, and starts it again: an
+    /// import whose folder was relocated by mistake ended partway, with nothing said.
+    #[test]
+    fn a_refused_relocation_leaves_the_folder_scanned() {
+        let img = jpeg(16, 16);
+        let f = fixture(&[("sub/a.jpg", &img)]);
+        let watched = f.engine.lib.add_watched_folder(&f.photos, &[]).unwrap();
+        f.engine.start_scan(watched.clone());
+
+        let nowhere = f.dir.path().join("nowhere");
+        assert!(f.engine.relocate_folder(watched.id, &nowhere).is_err());
+        f.settle();
+
+        assert_eq!(f.engine.grid().1.len(), 1);
+    }
+
+    /// An offline folder relocated to the path it has, its drive being back: watched and
+    /// scanned. Only marked online, it was neither, and the poll of offline roots had
+    /// stopped looking at it.
+    #[test]
+    fn an_offline_folder_relocated_to_its_own_path_is_watched_and_scanned() {
+        let img = jpeg(16, 16);
+        let f = fixture(&[("a.jpg", &img)]);
+        let watched = f.add_photos();
+        f.settle();
+        f.engine.start_watcher();
+        let service = f.engine.watcher_service().unwrap();
+        // With no OS watcher to register with, an attempt leaves the folder degraded.
+        service.take_watcher_for_test();
+        f.engine.lib.set_watched_online(watched.id, false).unwrap();
+        std::fs::write(f.photos.join("new.jpg"), &img).unwrap();
+
+        f.engine.relocate_folder(watched.id, &f.photos).unwrap();
+        f.settle();
+
+        assert_eq!(f.engine.grid().1.len(), 2, "scanned");
+        assert!(f.engine.lib.watched_folders().unwrap()[0].online);
+        assert!(service.is_degraded(watched.id), "a watch was asked for");
+        f.engine.stop_watcher();
     }
 
     /// The startup collection used to walk the whole cache, two files per photo, on every

@@ -4817,6 +4817,27 @@ mod tests {
         assert!(is_hidden(&lib, id));
     }
 
+    /// The same for a whole watched folder relocated to a copy made without its dot-files.
+    #[test]
+    fn a_photo_hidden_by_picasa_stays_hidden_when_its_root_is_relocated_without_its_ini() {
+        let (dir, lib) = temp_library();
+        let root = photos_root(&dir);
+        let (watched, _, id) = hidden_by_picasa(&lib, &root);
+
+        let copy = dir.path().join("copy");
+        fs::create_dir_all(copy.join("x")).unwrap();
+        for name in ["a.jpg", "keep.jpg"] {
+            fs::rename(root.join("x").join(name), copy.join("x").join(name)).unwrap();
+        }
+        let relocated = lib
+            .relocate_watched_folder(watched.id, &copy, &[])
+            .unwrap()
+            .watched;
+
+        assert_eq!(scan(&lib, &relocated, 2).rehidden, 0);
+        assert!(is_hidden(&lib, id), "a relocation un-hid the photo");
+    }
+
     /// Forgetting the INI's answer has to stop at hidden photos. A photo the user un-hid in
     /// photon keeps the "yes" its INI still says (photon never writes `hidden=`), and that
     /// record is all that holds the unhide: forgotten, the renamed folder's INI was a first

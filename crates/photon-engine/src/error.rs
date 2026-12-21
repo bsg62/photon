@@ -24,6 +24,7 @@ impl From<photon_core::Error> for AppError {
             NotAFolder(_) => "notAFolder",
             FolderOverlap { .. } => "folderOverlap",
             FolderExcluded { .. } => "folderExcluded",
+            NotTheFolder { .. } => "notTheFolder",
             NotFound(_) => "notFound",
             IniWrite { .. } => "iniWrite",
             EmptyAlbumName => "emptyAlbumName",

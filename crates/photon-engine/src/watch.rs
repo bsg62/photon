@@ -171,6 +171,12 @@ impl WatcherService {
         self.degraded.lock().contains(&id)
     }
 
+    /// Test-only: the OS watcher gone, as when the subsystem is down.
+    #[cfg(test)]
+    pub(crate) fn take_watcher_for_test(&self) {
+        self.watcher.lock().take();
+    }
+
     /// Registers a watch for a folder added after the service started (`Engine::add_folder`
     /// calls this), so it gets live updates immediately instead of waiting for a restart.
     /// Falls back to `degraded` exactly like start-time registration when it fails, or when
