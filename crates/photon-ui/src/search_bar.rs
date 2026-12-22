@@ -213,6 +213,11 @@ impl SearchBar {
                     None | Some(0) => len - 1,
                     Some(i) => i - 1,
                 });
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
+                // Asked before the bare Tab, which `consume_key` finds in this one too. The
+                // field claims both while the popup is open, so the way back is walked here.
+                ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::Previous));
+                ui.ctx().request_repaint();
             } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
                 let pick = self.complete_idx.unwrap_or(0);
                 accepted_by_key = pre_completions.apply(text, pick);
@@ -433,10 +438,14 @@ impl SearchBar {
             self.panel = None;
             self.term_keys = None;
 
-            // Keep autocomplete visible for one click frame when the user clicks a row
-            // inside the popup (which momentarily moves pointer/focus off `search-box`).
+            // Without the keyboard the popup stays only for a click on one of its rows, which
+            // takes the focus off the box before the row hears it. Not for a pointer that
+            // rests there: Enter leaves the box, and the popup lay over the photos.
             let in_complete = self.complete_panel.is_some_and(|panel| {
-                ui.input(|i| i.pointer.interact_pos().is_some_and(|p| panel.contains(p)))
+                ui.input(|i| {
+                    (i.pointer.any_down() || i.pointer.any_released())
+                        && i.pointer.interact_pos().is_some_and(|p| panel.contains(p))
+                })
             });
             let has_focus = ui.memory(|m| m.has_focus(id));
             let active = (has_focus || (self.complete_open && in_complete))

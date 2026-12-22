@@ -5,7 +5,7 @@ use crate::paths;
 use crate::{Error, Result};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -138,7 +138,13 @@ impl Library {
     /// `library.db` to another machine.
     ///
     /// `new_path` must exist as a directory, lie outside `excluded`, and not overlap any
-    /// *other* watched folder. Relocating to the exact stored path is a no-op.
+    /// *other* watched folder. At least one photo of the folder has to be there: the scans
+    /// that follow mark what they do not find missing and then purge it, so a folder picked
+    /// by mistake would cost every photo its albums, edits and people. One is enough, since a
+    /// copy may lack what the user deleted from it.
+    ///
+    /// Relocating to the exact stored path writes nothing. Whether the folder is online is
+    /// the scan's to say: a mount point can be there with no drive in it.
     pub fn relocate_watched_folder(
         &self,
         id: i64,
@@ -190,19 +196,8 @@ impl Library {
 
         let old_root = existing.path.clone();
         if new_root_str == old_root {
-            if !existing.online {
-                tx.execute(
-                    "UPDATE watched_folders SET online = 1 WHERE id = ?1",
-                    params![id],
-                )?;
-                tx.commit()?;
-            }
             return Ok(RelocatedFolder {
-                watched: WatchedFolder {
-                    id,
-                    path: old_root.clone(),
-                    online: true,
-                },
+                watched: existing,
                 old_path: old_root,
                 moved_thumbs: Vec::new(),
                 changed: false,
@@ -261,6 +256,10 @@ impl Library {
         // and before/after thumbnail keys.
         let mut item_updates: Vec<(i64, String)> = Vec::new();
         let mut moved_thumbs: Vec<(u64, u64)> = Vec::new();
+        let mut found_one = false;
+        // Folders that are not there, so that the photos in them cost one look and not one
+        // each: this runs under the writer's lock, and the new place may be a slow share.
+        let mut absent: HashSet<PathBuf> = HashSet::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT i.id, i.path, i.size, i.mtime_ms, i.edit_turns, i.edit_crop
@@ -278,6 +277,7 @@ impl Library {
                 if let Some(rebased) = rebase_path(&item_path, &old_root, &canonical)
                     && rebased != item_path
                 {
+                    found_one = found_one || is_there(Path::new(&rebased), &mut absent);
                     let edit = Edit::new(turns as u8, crop.map(Crop::from_db)).unwrap_or_default();
                     let old_key = edit.thumb_key(fingerprint(&item_path, size, mtime_ms));
                     let new_key = edit.thumb_key(fingerprint(&rebased, size, mtime_ms));
@@ -285,6 +285,13 @@ impl Library {
                     item_updates.push((item_id, rebased));
                 }
             }
+        }
+
+        if !item_updates.is_empty() && !found_one {
+            return Err(Error::NotTheFolder {
+                from: old_root,
+                to: new_root_str,
+            });
         }
 
         // Update watched_folders first.
@@ -328,8 +335,13 @@ impl Library {
                 park.execute(params![item_id, format!("\0relocate\0{item_id}")])?;
             }
             drop(park);
+            // A hidden photo forgets what Picasa's INI said of it, for the reason
+            // `move_items` gives: a copy made without its dot-files has no line for it, and
+            // a stored "yes" against that reads as Picasa un-hiding the photo.
             let mut set_item = tx.prepare_cached(
-                "UPDATE items SET path = ?2, thumb_state = 0, thumb_error = NULL WHERE id = ?1",
+                "UPDATE items SET path = ?2, thumb_state = 0, thumb_error = NULL,
+                        picasa_hidden = CASE WHEN hidden = 1 THEN NULL ELSE picasa_hidden END
+                 WHERE id = ?1",
             )?;
             for (item_id, rebased) in &item_updates {
                 set_item.execute(params![item_id, rebased])?;
@@ -612,21 +624,45 @@ fn delete_until_stable(mut delete: impl FnMut() -> rusqlite::Result<usize>) -> R
     }
 }
 
-/// Replaces a leading `old_root` in `path` with `new_root`, normalising either `/` or `\`
-/// separators in the relative tail so a library copied across OSes relocates cleanly.
+/// Whether the file `path` is there. `absent` holds the folders found not to be, and gains
+/// this one's.
+fn is_there(path: &Path, absent: &mut HashSet<PathBuf>) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if absent.contains(dir) {
+        return false;
+    }
+    if !dir.is_dir() {
+        absent.insert(dir.to_path_buf());
+        return false;
+    }
+    // Not through a link: the scanner follows none, and would not find the photo.
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+/// Replaces a leading `old_root` in `path` with `new_root`, splitting the relative tail at
+/// the separators of the system that wrote it, so a library copied across OSes relocates
+/// cleanly. A stored path is absolute: one that begins with `/` is not Windows', and there a
+/// `\` is a letter of a name.
 /// Returns `None` when `path` does not sit at or under `old_root`.
 pub(crate) fn rebase_path(path: &str, old_root: &str, new_root: &Path) -> Option<String> {
-    let old_trimmed = old_root.trim_end_matches(['/', '\\']);
+    let separators: &[char] = if old_root.starts_with('/') {
+        &['/']
+    } else {
+        &['/', '\\']
+    };
+    let old_trimmed = old_root.trim_end_matches(separators);
     let rel = if old_trimmed.is_empty() {
-        path.strip_prefix(['/', '\\']).unwrap_or(path)
+        path.strip_prefix(separators).unwrap_or(path)
     } else if path == old_trimmed || path == old_root {
         ""
     } else {
         let rest = path.strip_prefix(old_trimmed)?;
-        rest.strip_prefix(['/', '\\'])?
+        rest.strip_prefix(separators)?
     };
     let mut out = new_root.to_path_buf();
-    for segment in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+    for segment in rel.split(separators).filter(|s| !s.is_empty()) {
         out.push(segment);
     }
     out.to_str().map(str::to_owned)
@@ -1138,11 +1174,73 @@ mod tests {
         );
     }
 
+    /// A backslash is a separator only in a path Windows wrote. Anywhere else it is a letter
+    /// of a name, and split there the row named a file that does not exist: the scans after
+    /// it marked the photo missing and purged it.
+    #[test]
+    fn rebase_path_keeps_a_backslash_in_a_posix_name() {
+        assert_eq!(
+            rebase_path(r"/old/a\b/c\d.jpg", "/old", Path::new("/new")),
+            Some(
+                Path::new("/new")
+                    .join(r"a\b")
+                    .join(r"c\d.jpg")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        // Nor does one end the root: this is a sibling of `/old`.
+        assert_eq!(rebase_path(r"/old\a.jpg", "/old", Path::new("/new")), None);
+    }
+
+    /// The wrong folder picked: the first full scan of it marks every photo missing and the
+    /// second purges them, with their albums, edits and faces.
+    #[test]
+    fn relocate_refuses_a_folder_that_holds_none_of_the_photos() {
+        let (dir, lib) = temp_library();
+        let d = dirs(dir.path(), &["photos", "downloads", "copy/2024"]);
+        std::fs::write(d[1].join("other.jpg"), b"x").unwrap();
+        let w = lib.add_watched_folder(&d[0], &[]).unwrap();
+        let root = lib.upsert_folder(w.id, None, &w.path, 1).unwrap();
+        let sub_path = d[0].join("2024");
+        let sub = lib
+            .upsert_folder(w.id, Some(root), sub_path.to_str().unwrap(), 1)
+            .unwrap();
+        let at = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let ids = lib
+            .insert_items(&[
+                new_item(root, &at(d[0].join("a.jpg")), 1),
+                new_item(sub, &at(sub_path.join("b.jpg")), 2),
+            ])
+            .unwrap();
+
+        let err = lib
+            .relocate_watched_folder(w.id, &d[1], &[])
+            .expect_err("none of the photos are there");
+        assert!(err.to_string().contains("none of the photos"), "{err}");
+        assert_eq!(lib.watched_folders().unwrap()[0].path, w.path);
+        assert_eq!(
+            lib.item(ids[0]).unwrap().unwrap().path,
+            at(d[0].join("a.jpg"))
+        );
+
+        // One of them is enough: a copy may be missing files the user deleted from it.
+        std::fs::write(d[2].join("b.jpg"), b"x").unwrap();
+        let copy = d[2].parent().unwrap();
+        assert!(
+            lib.relocate_watched_folder(w.id, copy, &[])
+                .unwrap()
+                .changed
+        );
+    }
+
     #[test]
     fn relocate_rewrites_paths_and_preserves_metadata_and_ids() {
         let (dir, lib) = temp_library();
-        let dests = dirs(dir.path(), &["new_root"]);
+        let dests = dirs(dir.path(), &["new_root", "new_root/2024"]);
         let new_root = &dests[0];
+        std::fs::write(new_root.join("a.jpg"), b"x").unwrap();
+        std::fs::write(dests[1].join("b.jpg"), b"x").unwrap();
 
         // Seed an offline watched folder whose path is from another machine (Windows style).
         let w = watch(&lib, r"C:\Users\Alice\Pictures");
@@ -1264,6 +1362,8 @@ mod tests {
         assert!(noop.moved_thumbs.is_empty());
 
         // Relocating into a child of the old path must not trip UNIQUE(path).
+        dirs(&d[0], &["sub"]);
+        std::fs::write(d[0].join("sub").join("x.jpg"), b"x").unwrap();
         let nested = lib.relocate_watched_folder(wa.id, &d[0], &[]).unwrap();
         assert!(nested.changed);
         assert_eq!(Path::new(&nested.watched.path), d[0].as_path());

@@ -849,3 +849,9 @@ library, a file changed in the file manager, or Picasa will do.
 - [ ] Settings → Appearance → "Keep photos clear of the viewer's bar" on. Open a portrait photo (or any photo in a wide, low window): its foot is in full sight above the bar and the zoom slider, which stand in black. Open a photo with a caption of its own: the photo stops above the caption, too. Off again: the photo is fitted to the whole window, under the bar, as before.
 - [ ] With it on, hold an arrow key through a folder that mixes captioned and uncaptioned photos: between two alike the photo does not move; from one to the other it resizes once, a moment after the step, and never shrinks and grows back.
 - [ ] With it on, open the crop tool on a portrait photo: its bottom edge and handles are above the tool's bar, and can be dragged. Start a slideshow: the photo takes the whole window; move the mouse and the bar comes back over it.
+
+### Relocated folders and autocomplete
+
+- [ ] Copy a watched folder to another drive, add a photo to the copy, and Settings → Folders → Relocate… to it: the photos stay in their albums, their thumbnails do not load anew, and the added photo appears by itself. Unplug the drive, plug it in and relocate the folder to the path it has: it is scanned and says it is watched.
+- [ ] Relocate a folder to one that holds none of its photos: refused, in words that say why, and nothing in the grid changes.
+- [ ] Type `ta` in the search box with the pointer resting under it and press Enter: the popup is gone. Type it again and press Shift+Tab: the keyboard goes back and the text stays. Click a suggestion: it is put in the box, and the next letters follow it.

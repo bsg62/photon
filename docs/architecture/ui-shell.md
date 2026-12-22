@@ -352,6 +352,16 @@ any application. `egui_kittest` switches the blink off, so no test of the whole
 application sees it, and `a_window_with_a_search_shown_draws_nothing` leaves the box with
 Enter first to say what it does hold: a search shown, with the keys back in the grid.
 
+**Autocomplete is a state module and a popup of the box's.** `search_complete.rs` finds the
+term at the caret and ranks what fits it; `search_bar.rs` draws the popup and takes its keys
+before the field does. **It names nothing the sidebar would not**: a keyword only hidden photos
+carry is in `Collections::tags` with a count of 0, for Settings, and a folder whose photos were
+hidden one by one is not `hidden` (`Gear::folders` has those with a photo in sight). While it is
+open the field claims Tab, and Shift+Tab with it, so the way back is walked by hand
+(`Memory::move_focus`); `consume_key` ignores an extra Shift, so the Shift+Tab is asked about
+first. Without the keyboard the popup stays only while a button is down on it or let go of,
+which is a click on a row; a resting pointer kept it over the photos after Enter.
+
 **The controls at the right of the top bar hold nothing of their own.** `controls.rs`
 (state) is what they offer and what a choice makes of the sort, `controls_bar.rs` draws
 them, and the sort drawn is `Nav::sort_target`: the sort the last step asked leads to, as

@@ -468,6 +468,16 @@ impl App {
         match wrote {
             // The folder list is read again, as after a drop; and Settings' counts.
             SettingWrote::FolderRemoved(id) => {
+                // The field in its row goes with it: it is drawn nowhere then, and would
+                // still take the next folder dropped on Settings.
+                if let Some(Dialog::Settings(settings)) = &mut self.dialog
+                    && settings
+                        .relocating
+                        .as_ref()
+                        .is_some_and(|(of, _)| *of == id)
+                {
+                    settings.relocating = None;
+                }
                 // Its row goes when the list read after this answer arrives.
                 for (going, answered) in &mut self.removing {
                     if *going == id {

@@ -241,6 +241,29 @@ fn a_folder_is_relocated_through_its_inline_field() {
     assert_eq!(engine.lib.item_albums(item_id).unwrap(), vec![album.id]);
 }
 
+// A folder removed while its relocate field is open takes the field with it: left behind,
+// undrawn, it took the next folder dropped on Settings, which was then never watched.
+#[test]
+fn a_folder_removed_takes_its_relocate_field_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let more = photos_in(dir.path(), "More", &["c.jpg"]);
+    let (mut harness, mut driver, _) = opened_at(dir.path(), "Folders");
+    press(&mut driver, &mut harness, watched_list::RELOCATE);
+    driver.until(&mut harness, "the relocate field open", |app| {
+        settings(app).is_some_and(|s| s.relocating.is_some())
+    });
+    press(&mut driver, &mut harness, watched_list::REMOVE);
+    press(&mut driver, &mut harness, watched_list::REMOVE_YES);
+    driver.until(&mut harness, "the folder no longer watched", |app| {
+        app.watched().is_empty() && app.photos() == 0
+    });
+    driver.settle(&mut harness);
+
+    drop_on(&mut driver, &mut harness, &[&more]);
+    driver.settle(&mut harness);
+    assert_eq!(watched(harness.state()), [stored(&more)]);
+}
+
 /// Keywords put on the library's photos: `hiking` on both, `lake` on one.
 fn keyworded(driver: &mut Driver, harness: &mut Harness<'_>) {
     let engine = harness.state().engine().clone();

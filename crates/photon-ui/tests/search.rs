@@ -362,3 +362,118 @@ fn search_autocomplete_completes_prefixes_and_library_values() {
     escape(&mut driver, &mut harness);
     assert_eq!(harness.state().search_text(), "");
 }
+
+// The popup is the box's: Enter leaves the box for the photos, and the popup goes with it,
+// also with the pointer resting where it was. It lay over the first photos until the mouse
+// was moved.
+#[test]
+fn autocomplete_closes_when_enter_leaves_the_box_under_a_resting_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 50, 5, 0);
+    let (mut harness, mut driver) = opened(&library, 50);
+    find(&mut driver, &mut harness);
+    typed(&mut driver, &mut harness, "ta");
+    let row = harness.get_by_label("tag:").rect().center();
+    harness.event(egui::Event::PointerMoved(row));
+    driver.act(&mut harness);
+    assert!(harness.query_by_label("tag:").is_some());
+
+    harness.key_press_modifiers(Modifiers::NONE, Key::Enter);
+    driver.act(&mut harness);
+    driver.act(&mut harness);
+    assert!(harness.query_by_label("tag:").is_none());
+}
+
+// A press on a row takes the keyboard off the box before the row hears its click.
+#[test]
+fn a_click_on_a_suggestion_completes_it_and_keeps_the_keys_in_the_box() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 50, 5, 0);
+    let (mut harness, mut driver) = opened(&library, 50);
+    find(&mut driver, &mut harness);
+    typed(&mut driver, &mut harness, "ta");
+    click(&mut driver, &mut harness, "tag:");
+    assert_eq!(harness.state().search_text(), "tag:");
+    typed(&mut driver, &mut harness, "x");
+    assert_eq!(harness.state().search_text(), "tag:x");
+}
+
+// Shift+Tab goes back, as it does from any field; only a bare Tab takes the suggestion.
+#[test]
+fn shift_tab_leaves_the_box_without_taking_a_suggestion() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 50, 5, 0);
+    let (mut harness, mut driver) = opened(&library, 50);
+    find(&mut driver, &mut harness);
+    typed(&mut driver, &mut harness, "ta");
+    driver.act(&mut harness);
+    let in_box = harness.ctx.memory(|memory| memory.focused());
+    assert!(in_box.is_some());
+
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
+    driver.act(&mut harness);
+    driver.act(&mut harness);
+    assert_eq!(harness.state().search_text(), "ta");
+    let now = harness.ctx.memory(|memory| memory.focused());
+    assert!(now.is_some() && now != in_box, "the keyboard went back");
+    assert!(harness.query_by_label("tag:").is_none());
+}
+
+/// A library of two folders, 300 photos and 2, with the smaller one's photos hidden one by
+/// one - `Folder::hidden` stays off - and tagged; one photo in sight has a tag of its own.
+/// The hidden photos' folder, by name.
+fn one_folder_hidden_photo_by_photo(library: &photon_ui::fixture::Fixture) -> String {
+    let lib = Library::open(&library.dirs().db_path).unwrap();
+    let entries = lib.entries_for(GridView::All, "").unwrap();
+    let folder_of = |id| lib.item(id).unwrap().unwrap().folder_id;
+    let folders = lib.folders().unwrap();
+    let (hidden, seen): (Vec<i64>, Vec<i64>) =
+        (entries.iter().map(|entry| entry.id)).partition(|id| {
+            (folders.iter()).any(|f| f.id == folder_of(*id) && f.name == "folder-0001")
+        });
+    assert_eq!((hidden.len(), seen.len()), (2, 300));
+    for id in &hidden {
+        lib.add_item_tag(*id, "surprise party").unwrap();
+    }
+    lib.add_item_tag(seen[0], "summer").unwrap();
+    lib.set_hidden(&hidden, true).unwrap();
+    "folder-0001".to_owned()
+}
+
+// What only hidden photos carry is not offered: the sidebar does not name it either.
+#[test]
+fn autocomplete_names_no_keyword_of_hidden_photos_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 302, 0, 0);
+    one_folder_hidden_photo_by_photo(&library);
+    let (mut harness, mut driver) = opened(&library, 300);
+    driver.until(&mut harness, "the tags read", |app| {
+        app.collections().tags.len() == 2
+    });
+    driver.settle(&mut harness);
+    find(&mut driver, &mut harness);
+    typed(&mut driver, &mut harness, "tag:su");
+    assert!(harness.query_all_by_label("summer").count() > 0);
+    assert_eq!(harness.query_all_by_label("surprise party").count(), 0);
+}
+
+#[test]
+fn autocomplete_names_no_folder_of_hidden_photos_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = library(dir.path(), 302, 0, 0);
+    let hidden = one_folder_hidden_photo_by_photo(&library);
+    let (mut harness, mut driver) = opened(&library, 300);
+    driver.until(&mut harness, "the tags read", |app| {
+        app.collections().tags.len() == 2
+    });
+    driver.settle(&mut harness);
+    let in_sidebar = harness.query_all_by_label("folder-0000").count();
+    find(&mut driver, &mut harness);
+    typed(&mut driver, &mut harness, "folder:folder-000");
+    assert_eq!(
+        harness.query_all_by_label("folder-0000").count(),
+        in_sidebar + 1,
+        "the folder in sight is offered"
+    );
+    assert_eq!(harness.query_all_by_label(&hidden).count(), 0);
+}

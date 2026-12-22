@@ -47,6 +47,10 @@ pub enum Error {
     NotAFolder(PathBuf),
     #[error("folder overlaps the watched folder {existing}")]
     FolderOverlap { existing: String },
+    /// A relocation to a folder that holds none of the watched folder's photos: the wrong
+    /// one was picked, and scanning it would purge every one of them.
+    #[error("none of the photos in {from} are in {to}: choose the folder they are in now")]
+    NotTheFolder { from: String, to: String },
     #[error("{path} is used by photon itself and cannot be watched")]
     FolderExcluded { path: String },
     #[error("an album needs a name")]

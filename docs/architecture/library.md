@@ -72,8 +72,8 @@ item, or changing anything the thumbnail key is made of (`path`/`size`/`mtime_ms
 fingerprint columns, and `edit_turns`/`edit_crop`) — must call
 `settings::bump_thumb_gc_epoch` inside its own transaction. Today that is `purge_items`,
 `purge_at` (the scanner's purge by path), `update_items`, `remove_watched_folder`,
-`set_item_edit` and `move_items` (a moved row's old key is garbage). The tripwire test in
-`settings.rs` enumerates those six, so a *new* orphaning write is not caught
+`set_item_edit`, `move_items` (a moved row's old key is garbage) and
+`relocate_watched_folder`. The tripwire test in `settings.rs` enumerates those seven, so a *new* orphaning write is not caught
 automatically; `apply_moves` returns before calling `move_items` for a batch with no move, since
 the epoch moves even for no rows and every import would make the walk of the cache due
 (`an_import_that_follows_no_move_orphans_no_thumbnail`); the seven-day `THUMB_GC_MAX_AGE`
