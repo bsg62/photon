@@ -101,6 +101,10 @@ fn remove_folder_id(id: i64) -> Id {
     Id::new(("settings-folder-remove", id))
 }
 
+fn relocate_folder_id(id: i64) -> Id {
+    Id::new(("settings-relocate", id))
+}
+
 fn remove_tag_id(tag: &str) -> Id {
     Id::new(("settings-tag-remove", tag))
 }
@@ -1061,11 +1065,18 @@ impl SettingsView {
             if page.sees(row) {
                 self.folder_row(ui, page, row, folder, (name_line, small_line), palette);
             }
-            if let Some(question @ Question::RemoveFolder { id, .. }) = settings.question()
-                && *id == folder.id
-            {
+            let asks = match settings.question() {
+                Some(question @ Question::RemoveFolder { id, .. }) if *id == folder.id => {
+                    Some((question, remove_folder_id(folder.id)))
+                }
+                Some(question @ Question::RelocatePartly { id, .. }) if *id == folder.id => {
+                    Some((question, relocate_folder_id(folder.id)))
+                }
+                _ => None,
+            };
+            if let Some((question, back_to)) = asks {
                 page.gap(S[1]);
-                self.question(ui, page, question, remove_folder_id(folder.id), palette);
+                self.question(ui, page, question, back_to, palette);
                 page.gap(S[1]);
             }
             if let Some((rel_id, field)) = &settings.relocating
@@ -1414,10 +1425,11 @@ impl SettingsView {
         let relocate = button(
             ui,
             relocate_at,
-            Id::new(("settings-relocate", folder.id)),
+            relocate_folder_id(folder.id),
             watched_list::RELOCATE,
             if folder.going { Look::Off } else { Look::Plain },
         );
+        self.give_back(&relocate);
         if relocate.clicked() {
             page.asked.push(Asked::RelocateOpen(folder.id));
         }

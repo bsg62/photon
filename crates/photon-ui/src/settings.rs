@@ -313,6 +313,13 @@ pub enum Question {
         id: i64,
         path: String,
     },
+    /// A folder relocated to `path`, where only `found` of its `total` photos are.
+    RelocatePartly {
+        id: i64,
+        path: String,
+        found: usize,
+        total: usize,
+    },
     RemoveTag(String),
     /// A keyword renamed onto one that is there, or listed under Changes: the words of
     /// the question, which the renamer holds.
@@ -325,6 +332,9 @@ impl Question {
         match self {
             Question::SwitchOff(named) => switch_off_warning(*named),
             Question::RemoveFolder { path, .. } => crate::watched_list::remove_question(path),
+            Question::RelocatePartly {
+                path, found, total, ..
+            } => crate::watched_list::relocate_question(path, *found, *total),
             Question::RemoveTag(tag) => crate::tag_manager::remove_question(tag),
             Question::Rename(words) => words.clone(),
         }
@@ -335,6 +345,7 @@ impl Question {
         match self {
             Question::SwitchOff(_) => STOP_FINDING,
             Question::RemoveFolder { .. } => crate::watched_list::REMOVE_YES,
+            Question::RelocatePartly { .. } => crate::watched_list::RELOCATE_YES,
             Question::RemoveTag(_) => crate::tag_manager::REMOVE_YES,
             Question::Rename(words) if words.starts_with("Merge") => crate::tag_manager::MERGE_YES,
             Question::Rename(_) => crate::tag_manager::RENAME_YES,
@@ -544,6 +555,14 @@ impl Settings {
     pub fn let_go_of_question(&mut self) {
         if let Some(Question::Rename(_)) = self.question.take() {
             self.renamer.declined();
+        }
+    }
+
+    /// The question about a relocation let go of, where one is asked: its path is being typed
+    /// over, or its field was closed.
+    pub fn let_go_of_relocation(&mut self) {
+        if let Some(Question::RelocatePartly { .. }) = self.question {
+            self.question = None;
         }
     }
 }

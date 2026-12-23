@@ -314,12 +314,26 @@ pub fn remove_folder(engine: &Arc<Engine>, watched_id: i64) -> CmdResult<()> {
     Ok(engine.remove_folder(watched_id)?)
 }
 
+/// What became of a relocation: done, or not begun, since only some of the photos are at the
+/// new place and the user has not agreed to lose the others.
+#[derive(Debug)]
+pub enum Relocation {
+    Done(WatchedFolder),
+    Partial { found: usize, total: usize },
+}
+
+/// `agreed` is how many photos the user has agreed to lose: nought until they were asked.
 pub fn relocate_folder(
     engine: &Arc<Engine>,
     watched_id: i64,
     path: &str,
-) -> CmdResult<WatchedFolder> {
-    Ok(engine.relocate_folder(watched_id, Path::new(path))?)
+    agreed: usize,
+) -> CmdResult<Relocation> {
+    match engine.relocate_folder(watched_id, Path::new(path), agreed) {
+        Ok(watched) => Ok(Relocation::Done(watched)),
+        Err(Error::PartialCopy { found, total, .. }) => Ok(Relocation::Partial { found, total }),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Kept apart from `list_folders`, which runs on every scan completion and folder-status

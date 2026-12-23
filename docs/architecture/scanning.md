@@ -187,12 +187,19 @@ batch's insert, like asking the root before the stat, saves one call and changes
 `Library::relocate_watched_folder` re-roots every row and keeps its id. What it gets wrong is
 not seen until later: the first full scan of the new place marks what it does not find missing,
 the second purges it with its albums, edits and people. So at least one of the photos has to be
-there (`NotTheFolder`, `relocate_refuses_a_folder_that_holds_none_of_the_photos`); a `\` splits a
+there (`NotTheFolder`, `relocate_refuses_a_folder_that_holds_none_of_the_photos`), and where
+some are not, nothing is written until the user has agreed to lose as many (`PartialCopy`,
+`agreed`; `relocate_to_a_copy_that_lacks_photos_waits_until_that_is_agreed_to`). The photos are
+counted before the writer is taken and by listing each folder once, since the new place may be a
+slow share; photos already marked missing are not counted. A `\` splits a
 path only where the old root is Windows' (`rebase_path_keeps_a_backslash_in_a_posix_name`); and
 a hidden photo forgets `picasa_hidden`, as in `move_items`, since a copy may lack its dot-files.
 `Engine::relocate_folder` holds the id in `removing` while it writes, and **`start_scan` refuses
 an id in `removing` without a word**: the scan is started after it is taken out, on a refusal
 too when the relocation had stopped one (`a_refused_relocation_leaves_the_folder_scanned`).
+Settings asks in the folder's row (`Question::RelocatePartly`), but only while its Folders are on
+screen and nothing else is asked: the count comes a while after the press, and a question put in
+the place of another would take its answer. Otherwise a message says what was found.
 Relocated to the path it has, a folder is watched and scanned and nothing is written: whether
 it is online is the scan's to say.
 

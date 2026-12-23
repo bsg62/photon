@@ -1601,15 +1601,17 @@ impl Engine {
     /// Stops any scan of `watched_id`, re-roots its folders and items to `new_path` in the
     /// library, carries cached thumbnails along, moves the OS watch, refreshes the grid, and
     /// scans the new location. Relocated to the path it has, the folder is watched and
-    /// scanned as well: that is what an offline one, its drive back, is asked for.
+    /// scanned as well: that is what an offline one, its drive back, is asked for. `agreed`
+    /// is how many photos the user has agreed to lose (`Library::relocate_watched_folder`).
     pub fn relocate_folder(
         self: &Arc<Self>,
         watched_id: i64,
         new_path: &Path,
+        agreed: usize,
     ) -> Result<WatchedFolder> {
         self.removing.lock().insert(watched_id);
         let interrupted = self.is_scanning(watched_id);
-        let result = self.relocate_folder_inner(watched_id, new_path);
+        let result = self.relocate_folder_inner(watched_id, new_path, agreed);
         self.removing.lock().remove(&watched_id);
         // Only now: `start_scan` refuses a folder in `removing`, and says so to nobody.
         match &result {
@@ -1636,11 +1638,12 @@ impl Engine {
         self: &Arc<Self>,
         watched_id: i64,
         new_path: &Path,
+        agreed: usize,
     ) -> Result<WatchedFolder> {
         self.cancel_scan(watched_id);
-        let relocated = self
-            .lib
-            .relocate_watched_folder(watched_id, new_path, &self.excluded)?;
+        let relocated =
+            self.lib
+                .relocate_watched_folder(watched_id, new_path, &self.excluded, agreed)?;
         for (old_key, new_key) in &relocated.moved_thumbs {
             self.cache.rename(*old_key, *new_key);
         }
@@ -6222,7 +6225,7 @@ mod tests {
         let moved_dir = f.dir.path().join("moved_photos");
         std::fs::rename(&f.photos, &moved_dir).unwrap();
 
-        let relocated = f.engine.relocate_folder(watched.id, &moved_dir).unwrap();
+        let relocated = f.engine.relocate_folder(watched.id, &moved_dir, 0).unwrap();
         f.settle();
 
         assert_eq!(relocated.id, watched.id);
@@ -6253,7 +6256,7 @@ mod tests {
         std::fs::rename(&f.photos, &moved).unwrap();
         std::fs::write(moved.join("sub").join("new.jpg"), &img).unwrap();
 
-        f.engine.relocate_folder(watched.id, &moved).unwrap();
+        f.engine.relocate_folder(watched.id, &moved, 0).unwrap();
         f.settle();
 
         assert_eq!(f.engine.grid().1.len(), 2, "the photo added there is found");
@@ -6269,7 +6272,7 @@ mod tests {
         f.engine.start_scan(watched.clone());
 
         let nowhere = f.dir.path().join("nowhere");
-        assert!(f.engine.relocate_folder(watched.id, &nowhere).is_err());
+        assert!(f.engine.relocate_folder(watched.id, &nowhere, 0).is_err());
         f.settle();
 
         assert_eq!(f.engine.grid().1.len(), 1);
@@ -6291,7 +6294,7 @@ mod tests {
         f.engine.lib.set_watched_online(watched.id, false).unwrap();
         std::fs::write(f.photos.join("new.jpg"), &img).unwrap();
 
-        f.engine.relocate_folder(watched.id, &f.photos).unwrap();
+        f.engine.relocate_folder(watched.id, &f.photos, 0).unwrap();
         f.settle();
 
         assert_eq!(f.engine.grid().1.len(), 2, "scanned");
