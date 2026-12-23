@@ -1007,6 +1007,9 @@ fn a_keyword_picker_left_open_writes_nothing_to_a_photo_indexed_after_its_own_wa
             phase: egui::TouchPhase::Move,
             modifiers: Modifiers::NONE,
         });
+        // The frame that carries it: `frames_in` draws those asked for, and with none due
+        // the wheel was turned twenty times and heard by nobody.
+        driver.act(&mut harness);
         driver.frames_in(&mut harness, 0.5);
     }
     assert!(

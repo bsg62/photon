@@ -75,6 +75,8 @@ pub struct Compare {
     panes: Vec<Pane>,
     focus: usize,
     zoom: Zoom,
+    /// The version of the grid the panes were last read against (`grid_says`).
+    read: Option<u64>,
 }
 
 impl Compare {
@@ -85,6 +87,7 @@ impl Compare {
             panes,
             focus: 0,
             zoom: Zoom::default(),
+            read: None,
         })
     }
 
@@ -106,6 +109,31 @@ impl Compare {
         &mut self.zoom
     }
 
+    /// What the grid on screen, at `version`, says of each pane's photo where it holds it:
+    /// its star and its key. Answers which panes are of another key now, for their full
+    /// pictures to be made again.
+    pub fn grid_says(
+        &mut self,
+        version: u64,
+        of: impl Fn(i64) -> Option<(bool, u64)>,
+    ) -> Vec<usize> {
+        // Each grid once, and not at every frame: a star written since (`starred`) is newer
+        // than the grid still on screen, which is replaced a moment later - in Starred by
+        // one that does not hold the photo, and so says nothing of it.
+        if self.read.replace(version) == Some(version) {
+            return Vec::new();
+        }
+        let says: Vec<(i64, bool, u64)> = (self.panes.iter())
+            .filter_map(|pane| of(pane.id).map(|(starred, key)| (pane.id, starred, key)))
+            .collect();
+        (says.into_iter())
+            .filter_map(|(id, starred, key)| {
+                self.starred(id, starred);
+                self.rekey(id, key)
+            })
+            .collect()
+    }
+
     /// A pane's star, as the library has it since.
     pub fn starred(&mut self, id: i64, starred: bool) {
         for pane in self.panes.iter_mut().filter(|pane| pane.id == id) {
@@ -115,7 +143,7 @@ impl Compare {
 
     /// A pane's photo under another key - turned or rewritten elsewhere: answers which
     /// pane, for its full picture to be made again.
-    pub fn rekey(&mut self, id: i64, key: u64) -> Option<usize> {
+    fn rekey(&mut self, id: i64, key: u64) -> Option<usize> {
         let n = self
             .panes
             .iter()
@@ -182,6 +210,26 @@ mod tests {
 
     fn opened(ids: &[i64]) -> Compare {
         Compare::open(ids.iter().map(|id| pane(*id)).collect()).unwrap()
+    }
+
+    // In Starred a write's answer can come before the grid it made: the old grid, read
+    // again, put the star back, and the new one, without the photo, never took it off.
+    #[test]
+    fn a_grid_read_before_a_star_was_written_does_not_put_it_back() {
+        let mut c = opened(&[1, 2]);
+        let old = |_| Some((true, 9));
+        assert_eq!(c.grid_says(4, old), [0, 1], "both of another key");
+        assert!(c.panes()[0].starred);
+
+        c.starred(1, false);
+        assert!(c.grid_says(4, old).is_empty());
+        assert!(!c.panes()[0].starred, "the grid from before the write");
+
+        c.grid_says(5, |id| (id == 2).then_some((true, 9)));
+        assert_eq!((c.panes()[0].starred, c.panes()[1].starred), (false, true));
+        // One made since that holds it says how it is: starred again elsewhere.
+        c.grid_says(6, old);
+        assert!(c.panes()[0].starred);
     }
 
     #[test]
