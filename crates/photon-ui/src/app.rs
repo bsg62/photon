@@ -4794,7 +4794,7 @@ impl App {
                     }
                 }
                 Ok(Ok(Wrote::Stored)) => {}
-                Ok(Ok(Wrote::Setting(wrote))) => self.setting_written(wrote),
+                Ok(Ok(Wrote::Setting(wrote))) => self.setting_written(wrote, now_ms),
                 Ok(Err(Unwritten::Setting { refused, said })) => {
                     // Said under the field that waits for it, or as a message.
                     if let Some(said) = self.setting_refused(refused, said) {

@@ -610,7 +610,7 @@ mod tests {
         let moved_to = _dir.path().join("relocated");
         std::fs::create_dir_all(&moved_to).unwrap();
         std::fs::write(moved_to.join("c.jpg"), b"x").unwrap();
-        lib.relocate_watched_folder(watched, &moved_to, &[])
+        lib.relocate_watched_folder(watched, &moved_to, &[], usize::MAX)
             .unwrap();
         assert!(
             lib.thumb_gc_due(1_000, WEEK).unwrap().is_some(),

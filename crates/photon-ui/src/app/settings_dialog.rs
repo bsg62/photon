@@ -6,7 +6,7 @@
 use super::{App, Unwritten, Write, Wrote};
 use crate::{
     dialogs::Dialog,
-    export_dialog,
+    export_dialog::{self, Dest},
     settings::{
         About, Asked, Counted, MEMORY_POLL_MS, Memory, Question, Section, Seen, Settings, Stored,
     },
@@ -15,7 +15,10 @@ use crate::{
 };
 use eframe::egui;
 use photon_core::library::{TagRule, ThemeChoice, WatchedFolder};
-use photon_engine::{commands, engine::Engine};
+use photon_engine::{
+    commands::{self, Relocation},
+    engine::Engine,
+};
 use std::{collections::HashMap, path::Path, sync::Arc};
 
 /// What Settings reads again at every change of the library's data: each watched
@@ -97,9 +100,11 @@ pub(super) enum SettingWrite {
     /// A watched folder taken out of the library: its files stay where they are.
     RemoveFolder(i64),
     /// A watched folder re-rooted to `path`, keeping its items, albums, edits and faces.
+    /// `agreed` is how many of them the user has agreed to lose, not being there.
     RelocateFolder {
         id: i64,
         path: String,
+        agreed: usize,
         sent: Option<u64>,
         opening: u64,
     },
@@ -135,6 +140,15 @@ pub(super) enum SettingWrote {
     /// A watched folder relocated to a new path.
     FolderRelocated {
         folder: WatchedFolder,
+        sent: Option<u64>,
+        opening: u64,
+    },
+    /// Not relocated: only `found` of its `total` photos are at `path`, and the user is asked.
+    RelocatePartly {
+        id: i64,
+        path: String,
+        found: usize,
+        total: usize,
         sent: Option<u64>,
         opening: u64,
     },
@@ -192,13 +206,24 @@ pub(super) fn store(engine: &Arc<Engine>, write: SettingWrite) -> Result<Wrote, 
         SettingWrite::RelocateFolder {
             id,
             path,
+            agreed,
             sent,
             opening,
-        } => commands::relocate_folder(engine, id, &path)
-            .map(|folder| SettingWrote::FolderRelocated {
-                folder,
-                sent,
-                opening,
+        } => commands::relocate_folder(engine, id, &path, agreed)
+            .map(|became| match became {
+                Relocation::Done(folder) => SettingWrote::FolderRelocated {
+                    folder,
+                    sent,
+                    opening,
+                },
+                Relocation::Partial { found, total } => SettingWrote::RelocatePartly {
+                    id,
+                    path,
+                    found,
+                    total,
+                    sent,
+                    opening,
+                },
             })
             .map_err(refused(Refused::Relocate { id, sent, opening }))?,
         SettingWrite::AddFolder {
@@ -464,8 +489,48 @@ impl App {
     }
 
     /// What the library made of a setting written.
-    pub(super) fn setting_written(&mut self, wrote: SettingWrote) {
+    pub(super) fn setting_written(&mut self, wrote: SettingWrote, now_ms: f64) {
         match wrote {
+            // Asked in the folder's row - unless Settings has closed since, shows something
+            // else or asks something else: a question put in the place of the one being
+            // answered would take its answer. Then what was found is said, and Relocate…
+            // asks again.
+            SettingWrote::RelocatePartly {
+                id,
+                path,
+                found,
+                total,
+                sent,
+                opening,
+            } => {
+                self.relocating.retain(|&going| going != id);
+                let question = Question::RelocatePartly {
+                    id,
+                    path,
+                    found,
+                    total,
+                };
+                if let Some(Dialog::Settings(settings)) = &mut self.dialog
+                    && settings.opening == opening
+                {
+                    if let (Some(sent), Some((_, field))) = (sent, &mut settings.relocating) {
+                        field.given_back(sent);
+                    }
+                    if settings.section == Section::Folders && settings.question().is_none() {
+                        settings.ask(question);
+                        return;
+                    }
+                }
+                self.toasts.error(
+                    format!(
+                        "The folder was not relocated: only {} of its {} are there.",
+                        crate::grid::labels::grouped(found),
+                        crate::tag_manager::photos(i64::try_from(total).unwrap_or(i64::MAX)),
+                    ),
+                    now_ms,
+                );
+                return;
+            }
             // The folder list is read again, as after a drop; and Settings' counts.
             SettingWrote::FolderRemoved(id) => {
                 // The field in its row goes with it: it is drawn nowhere then, and would
@@ -575,6 +640,7 @@ impl App {
             SettingWrote::Stored
             | SettingWrote::FolderRemoved(_)
             | SettingWrote::FolderRelocated { .. }
+            | SettingWrote::RelocatePartly { .. }
             | SettingWrote::FolderAdded { .. }
             | SettingWrote::TagRenamed { .. }
             | SettingWrote::TagRules => {}
@@ -652,6 +718,7 @@ impl App {
         self.push_setting(SettingWrite::RelocateFolder {
             id,
             path,
+            agreed: 0,
             sent: None,
             opening,
         });
@@ -732,6 +799,33 @@ impl App {
                             self.removing.push((id, false));
                             self.push_setting(SettingWrite::RemoveFolder(id));
                         }
+                        // The number asked about is what is agreed to: with more missing by
+                        // now, the library has it asked again.
+                        Some(Question::RelocatePartly {
+                            id,
+                            path,
+                            found,
+                            total,
+                        }) => {
+                            let sent = match &mut settings.relocating {
+                                Some((of, field))
+                                    if *of == id && *field.dest() == Dest::Passed(path.clone()) =>
+                                {
+                                    field.send().map(|(_, sent)| sent)
+                                }
+                                _ => None,
+                            };
+                            if !self.relocating.contains(&id) {
+                                self.relocating.push(id);
+                            }
+                            self.push_setting(SettingWrite::RelocateFolder {
+                                id,
+                                path,
+                                agreed: total - found,
+                                sent,
+                                opening,
+                            });
+                        }
                         Some(Question::RemoveTag(tag)) => {
                             self.push_setting(SettingWrite::HideTag(tag));
                         }
@@ -760,6 +854,7 @@ impl App {
                 }
                 Asked::RelocateChoose => self.pick_folder(super::pick::PickFor::RelocateField),
                 Asked::RelocatePath(text) => {
+                    settings.let_go_of_relocation();
                     if let Some(ask) =
                         (settings.relocating.as_mut()).and_then(|(_, field)| field.type_in(text))
                     {
@@ -767,6 +862,7 @@ impl App {
                     }
                 }
                 Asked::RelocateSend => {
+                    settings.let_go_of_relocation();
                     let opening = settings.opening;
                     if let Some((id, (path, sent))) = settings
                         .relocating
@@ -779,12 +875,14 @@ impl App {
                         self.push_setting(SettingWrite::RelocateFolder {
                             id,
                             path,
+                            agreed: 0,
                             sent: Some(sent),
                             opening,
                         });
                     }
                 }
                 Asked::RelocateClose => {
+                    settings.let_go_of_relocation();
                     settings.relocating = None;
                 }
                 Asked::AddChoose => self.pick_folder(super::pick::PickFor::AddFolder),

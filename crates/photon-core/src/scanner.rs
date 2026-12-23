@@ -4830,7 +4830,7 @@ mod tests {
             fs::rename(root.join("x").join(name), copy.join("x").join(name)).unwrap();
         }
         let relocated = lib
-            .relocate_watched_folder(watched.id, &copy, &[])
+            .relocate_watched_folder(watched.id, &copy, &[], 0)
             .unwrap()
             .watched;
 

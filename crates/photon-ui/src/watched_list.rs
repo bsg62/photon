@@ -40,6 +40,27 @@ pub fn remove_question(path: &str) -> String {
     format!("Remove “{path}” from photon? Your files stay where they are.")
 }
 
+pub const RELOCATE_YES: &str = "Relocate anyway";
+
+/// The question asked in a folder's row before it is relocated to `path`, where only `found`
+/// of its `total` photos are: what the library keeps of the others goes, and no file does.
+pub fn relocate_question(path: &str, found: usize, total: usize) -> String {
+    let missing = total - found;
+    let found = crate::grid::labels::grouped(found);
+    let (others, with) = match missing {
+        1 => ("other one".to_owned(), "its"),
+        _ => (
+            format!("other {}", crate::grid::labels::grouped(missing)),
+            "their",
+        ),
+    };
+    let total = photos(i64::try_from(total).unwrap_or(i64::MAX));
+    format!(
+        "Only {found} of {total} found in “{path}”. If you relocate the folder there, photon \
+         will forget the {others}, with {with} albums, edits and people. No files are deleted."
+    )
+}
+
 /// How a watched folder is doing, as its row says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -208,6 +229,14 @@ impl Adding {
         }
     }
 
+    /// The folder sent under `sent` was not taken, and nothing is wrong with its path: the
+    /// user is asked something first. The field takes typing, and can send it again.
+    pub fn given_back(&mut self, sent: u64) {
+        if self.sent == Some(sent) {
+            self.sent = None;
+        }
+    }
+
     /// Whether the answer to `sent` is this field's: the one it is waiting for.
     pub fn waits_for(&self, sent: u64) -> bool {
         self.sent == Some(sent)
@@ -217,6 +246,17 @@ impl Adding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_relocate_question_counts_what_is_there_and_what_would_be_forgotten() {
+        assert_eq!(
+            relocate_question("/new", 120, 4000),
+            "Only 120 of 4,000 photos found in “/new”. If you relocate the folder there, photon \
+             will forget the other 3,880, with their albums, edits and people. No files are \
+             deleted."
+        );
+        assert!(relocate_question("/new", 1, 2).contains("forget the other one, with its albums"));
+    }
 
     // `settings.test.ts`'s cases: a scan first, then offline, then the watcher.
     #[test]

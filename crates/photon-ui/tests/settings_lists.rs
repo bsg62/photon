@@ -37,9 +37,18 @@ fn typed(driver: &mut Driver, harness: &mut Harness<'_>, text: &str) {
 /// folder picker can be opened there, so "Add folder…" opens the field a folder's path is
 /// typed in (`add_field`).
 fn opened_at<'a>(dir: &Path, section: &str) -> (Harness<'a>, Driver, PathBuf) {
-    let pictures = photos_in(dir, "Pictures", &["a.jpg", "b.jpg"]);
     let picker = std::sync::Arc::new(Picker::default());
     *picker.answer.lock().unwrap() = photon_ui::platform::Picked::Unavailable;
+    opened_with(dir, section, picker)
+}
+
+/// The same with a folder picker of the test's.
+fn opened_with<'a>(
+    dir: &Path,
+    section: &str,
+    picker: std::sync::Arc<Picker>,
+) -> (Harness<'a>, Driver, PathBuf) {
+    let pictures = photos_in(dir, "Pictures", &["a.jpg", "b.jpg"]);
     let (mut harness, mut driver, _) = over_with(dir, Some(&pictures), picker);
     driver.until(&mut harness, "the photos shown", |app| {
         app.photos() == 2 && app.last_frame().is_some_and(|frame| frame.settled)
@@ -239,6 +248,82 @@ fn a_folder_is_relocated_through_its_inline_field() {
             && app.photos() == 2
     });
     assert_eq!(engine.lib.item_albums(item_id).unwrap(), vec![album.id]);
+}
+
+// A copy that lacks a photo is asked about in the folder's row, and until "Relocate anyway"
+// nothing is relocated; Cancel leaves the field to be sent again.
+#[test]
+fn a_relocation_to_a_partial_copy_asks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = photos_in(dir.path(), "Copy", &["a.jpg"]);
+    let (mut harness, mut driver, pictures) = opened_at(dir.path(), "Folders");
+    press(&mut driver, &mut harness, watched_list::RELOCATE);
+    driver.until(&mut harness, "the relocate field open", |app| {
+        settings(app).is_some_and(|s| s.relocating.is_some())
+    });
+    driver.act(&mut harness);
+    typed(&mut driver, &mut harness, copy.to_str().unwrap());
+    let words = watched_list::relocate_question(copy.to_str().unwrap(), 1, 2);
+    for answer in ["Cancel", watched_list::RELOCATE_YES] {
+        driver.until(&mut harness, "the path passed, to be sent", |app| {
+            settings(app)
+                .and_then(|s| s.relocating.as_ref())
+                .is_some_and(|(_, f)| matches!(f.dest(), Dest::Passed(_)) && !f.busy())
+        });
+        press(&mut driver, &mut harness, watched_list::RELOCATE_SEND);
+        driver.until(&mut harness, "the question asked", |app| {
+            settings(app).is_some_and(|s| s.question().is_some())
+        });
+        driver.act(&mut harness);
+        assert!(harness.query_by_label(&words).is_some(), "{words}");
+        assert_eq!(watched(harness.state()), [stored(&pictures)]);
+        // The question's Cancel, not the field's under it.
+        press_near(
+            &mut driver,
+            &mut harness,
+            answer,
+            Some(watched_list::RELOCATE_YES),
+        );
+        assert!(settings(harness.state()).unwrap().question().is_none());
+    }
+    let expected = stored(&copy);
+    driver.until(&mut harness, "the folder relocated", |app| {
+        watched(app) == [expected.clone()]
+            && settings(app).is_some_and(|s| s.relocating.is_none())
+            && app.photos() == 1
+    });
+}
+
+// Settings at another section by the time the count is in: no question is put where nobody
+// sees it. A message says what was found, and nothing is relocated.
+#[test]
+fn a_partial_copy_found_after_the_folders_were_left_is_said_and_not_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = photos_in(dir.path(), "Copy", &["a.jpg"]);
+    let picker = std::sync::Arc::new(Picker::default());
+    *picker.answer.lock().unwrap() = photon_ui::platform::Picked::Folder(copy);
+    let (go, held) = std::sync::mpsc::channel();
+    *picker.held.lock().unwrap() = Some(held);
+    let (mut harness, mut driver, pictures) = opened_with(dir.path(), "Folders", picker);
+    let relocate = (harness.query_all_by_role_and_label(Role::Button, watched_list::RELOCATE))
+        .next()
+        .expect("Relocate… in the row");
+    relocate.click();
+    driver.act(&mut harness);
+    // Not `press`, which waits for the picker's thread.
+    (harness.query_all_by_role_and_label(Role::Button, "Tags"))
+        .find(|node| node.rect().left() > 140.0 && node.rect().top() > 80.0)
+        .expect("the Tags section")
+        .click();
+    driver.act(&mut harness);
+    go.send(()).unwrap();
+    driver.until(&mut harness, "what was found said", |app| {
+        app.toasts()
+            .iter()
+            .any(|toast| toast.message.contains("only 1 of its 2 photos are there"))
+    });
+    assert!(settings(harness.state()).unwrap().question().is_none());
+    assert_eq!(watched(harness.state()), [stored(&pictures)]);
 }
 
 // A folder removed while its relocate field is open takes the field with it: left behind,

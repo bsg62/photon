@@ -854,4 +854,5 @@ library, a file changed in the file manager, or Picasa will do.
 
 - [ ] Copy a watched folder to another drive, add a photo to the copy, and Settings → Folders → Relocate… to it: the photos stay in their albums, their thumbnails do not load anew, and the added photo appears by itself. Unplug the drive, plug it in and relocate the folder to the path it has: it is scanned and says it is watched.
 - [ ] Relocate a folder to one that holds none of its photos: refused, in words that say why, and nothing in the grid changes.
+- [ ] Copy a watched folder to another drive, delete a few photos from the copy, and relocate to it: the row says how many of the photos were found there. Cancel changes nothing; "Relocate anyway" relocates. Try a large folder on a network share: the window stays responsive while the photos are counted.
 - [ ] Type `ta` in the search box with the pointer resting under it and press Enter: the popup is gone. Type it again and press Shift+Tab: the keyboard goes back and the text stays. Click a suggestion: it is put in the box, and the next letters follow it.

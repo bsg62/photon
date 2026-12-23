@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -132,6 +133,44 @@ impl Library {
         Ok(())
     }
 
+    /// How many of the photos of watched folder `id` are where a relocation to `new_root`
+    /// would look for them. Nothing is looked for when it is the folder's own path.
+    fn photos_there(&self, id: i64, new_root: &Path) -> Result<There> {
+        let photos: Vec<(String, bool)> = {
+            let conn = self.reader()?;
+            let old_root: Option<String> = conn
+                .query_row(
+                    "SELECT path FROM watched_folders WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(old_root) = old_root.filter(|old| Path::new(old) != new_root) else {
+                return Ok(There::default());
+            };
+            let mut stmt = conn.prepare(
+                "SELECT i.path, i.missing_since IS NULL
+                 FROM items i JOIN folders f ON f.id = i.folder_id
+                 WHERE f.watched_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (rows.into_iter())
+                .filter_map(|(path, live)| Some((rebase_path(&path, &old_root, new_root)?, live)))
+                .collect()
+        };
+        let mut listings = Listings::default();
+        let mut there = There::default();
+        for (path, live) in &photos {
+            let found = listings.hold(Path::new(path));
+            there.any |= found;
+            there.found += usize::from(found && *live);
+            there.total += usize::from(*live);
+        }
+        Ok(there)
+    }
+
     /// Re-roots a watched folder and every folder and item under it to `new_path` in one
     /// transaction, keeping every row id so albums, user keywords, edits, faces, people,
     /// hidden flags, folder aliases and `last_folder` survive moving a drive or copying
@@ -140,8 +179,10 @@ impl Library {
     /// `new_path` must exist as a directory, lie outside `excluded`, and not overlap any
     /// *other* watched folder. At least one photo of the folder has to be there: the scans
     /// that follow mark what they do not find missing and then purge it, so a folder picked
-    /// by mistake would cost every photo its albums, edits and people. One is enough, since a
-    /// copy may lack what the user deleted from it.
+    /// by mistake would cost every photo its albums, edits and people. Where only some are,
+    /// the others would be purged the same way, so the user is told how many and asked
+    /// (`PartialCopy`): `agreed` is how many they have agreed to lose, nought until asked.
+    /// More than that missing is asked about again - a drive may be failing, or half mounted.
     ///
     /// Relocating to the exact stored path writes nothing. Whether the folder is online is
     /// the scan's to say: a mount point can be there with no drive in it.
@@ -150,6 +191,7 @@ impl Library {
         id: i64,
         new_path: &Path,
         excluded: &[PathBuf],
+        agreed: usize,
     ) -> Result<RelocatedFolder> {
         let canonical = paths::canonicalize(new_path)
             .map_err(|_| Error::FolderNotFound(new_path.to_path_buf()))?;
@@ -168,6 +210,9 @@ impl Library {
             .to_str()
             .ok_or_else(|| Error::NonUtf8Path(canonical.clone()))?
             .to_owned();
+
+        // Before the writer is taken: the new place may be a slow share.
+        let there = self.photos_there(id, &canonical)?;
 
         let mut conn = self.writer();
         let tx = conn.transaction()?;
@@ -256,10 +301,6 @@ impl Library {
         // and before/after thumbnail keys.
         let mut item_updates: Vec<(i64, String)> = Vec::new();
         let mut moved_thumbs: Vec<(u64, u64)> = Vec::new();
-        let mut found_one = false;
-        // Folders that are not there, so that the photos in them cost one look and not one
-        // each: this runs under the writer's lock, and the new place may be a slow share.
-        let mut absent: HashSet<PathBuf> = HashSet::new();
         {
             let mut stmt = tx.prepare(
                 "SELECT i.id, i.path, i.size, i.mtime_ms, i.edit_turns, i.edit_crop
@@ -277,7 +318,6 @@ impl Library {
                 if let Some(rebased) = rebase_path(&item_path, &old_root, &canonical)
                     && rebased != item_path
                 {
-                    found_one = found_one || is_there(Path::new(&rebased), &mut absent);
                     let edit = Edit::new(turns as u8, crop.map(Crop::from_db)).unwrap_or_default();
                     let old_key = edit.thumb_key(fingerprint(&item_path, size, mtime_ms));
                     let new_key = edit.thumb_key(fingerprint(&rebased, size, mtime_ms));
@@ -287,10 +327,17 @@ impl Library {
             }
         }
 
-        if !item_updates.is_empty() && !found_one {
+        if !item_updates.is_empty() && !there.any {
             return Err(Error::NotTheFolder {
                 from: old_root,
                 to: new_root_str,
+            });
+        }
+        if there.total - there.found > agreed {
+            return Err(Error::PartialCopy {
+                to: new_root_str,
+                found: there.found,
+                total: there.total,
             });
         }
 
@@ -624,21 +671,40 @@ fn delete_until_stable(mut delete: impl FnMut() -> rusqlite::Result<usize>) -> R
     }
 }
 
-/// Whether the file `path` is there. `absent` holds the folders found not to be, and gains
-/// this one's.
-fn is_there(path: &Path, absent: &mut HashSet<PathBuf>) -> bool {
-    let Some(dir) = path.parent() else {
-        return false;
-    };
-    if absent.contains(dir) {
-        return false;
+/// How many of a watched folder's photos are at a place it is to be relocated to.
+#[derive(Default)]
+struct There {
+    /// Of the photos not marked missing where the folder is now.
+    found: usize,
+    total: usize,
+    /// Whether any photo is there at all, those marked missing among them: they are found
+    /// again by a relocation to where they went.
+    any: bool,
+}
+
+/// The files of the folders looked into so far; None for one that could not be read.
+#[derive(Default)]
+struct Listings(HashMap<PathBuf, Option<HashSet<OsString>>>);
+
+impl Listings {
+    /// Whether the file `path` is there under exactly that name, as the scanner matches it.
+    /// Each folder is listed once: a look at every photo is a round trip each on a share.
+    fn hold(&mut self, path: &Path) -> bool {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        if !self.0.contains_key(dir) {
+            // Not through a link: the scanner follows none, and would not find the photo.
+            let files = std::fs::read_dir(dir).ok().map(|entries| {
+                (entries.flatten())
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                    .map(|entry| entry.file_name())
+                    .collect()
+            });
+            self.0.insert(dir.to_path_buf(), files);
+        }
+        (self.0.get(dir)).is_some_and(|files| files.as_ref().is_some_and(|f| f.contains(name)))
     }
-    if !dir.is_dir() {
-        absent.insert(dir.to_path_buf());
-        return false;
-    }
-    // Not through a link: the scanner follows none, and would not find the photo.
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 /// Replaces a leading `old_root` in `path` with `new_root`, splitting the relative tail at
@@ -1215,7 +1281,7 @@ mod tests {
             .unwrap();
 
         let err = lib
-            .relocate_watched_folder(w.id, &d[1], &[])
+            .relocate_watched_folder(w.id, &d[1], &[], 0)
             .expect_err("none of the photos are there");
         assert!(err.to_string().contains("none of the photos"), "{err}");
         assert_eq!(lib.watched_folders().unwrap()[0].path, w.path);
@@ -1223,12 +1289,55 @@ mod tests {
             lib.item(ids[0]).unwrap().unwrap().path,
             at(d[0].join("a.jpg"))
         );
+    }
 
-        // One of them is enough: a copy may be missing files the user deleted from it.
-        std::fs::write(d[2].join("b.jpg"), b"x").unwrap();
-        let copy = d[2].parent().unwrap();
+    /// A copy that lacks some of the photos costs those their albums, edits and people in
+    /// the second scan of it: how many is said first, and nothing is written until as many
+    /// have been agreed to.
+    #[test]
+    fn relocate_to_a_copy_that_lacks_photos_waits_until_that_is_agreed_to() {
+        let (dir, lib) = temp_library();
+        let d = dirs(dir.path(), &["photos/2024", "copy/2024"]);
+        let (old, copy) = (d[0].parent().unwrap(), d[1].parent().unwrap());
+        let w = lib.add_watched_folder(old, &[]).unwrap();
+        let root = lib.upsert_folder(w.id, None, &w.path, 1).unwrap();
+        let sub = lib
+            .upsert_folder(w.id, Some(root), d[0].to_str().unwrap(), 1)
+            .unwrap();
+        let at = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let ids = lib
+            .insert_items(&[
+                new_item(root, &at(old.join("a.jpg")), 1),
+                new_item(root, &at(old.join("b.jpg")), 2),
+                new_item(sub, &at(d[0].join("c.jpg")), 3),
+                new_item(sub, &at(d[0].join("gone.jpg")), 4),
+            ])
+            .unwrap();
+        // Already missing where the folder was: no loss of the relocation's, and not counted.
+        lib.mark_missing(&ids[3..], 1).unwrap();
+        std::fs::write(d[1].join("c.jpg"), b"x").unwrap();
+        // A folder of a photo's name is not the photo.
+        std::fs::create_dir(copy.join("a.jpg")).unwrap();
+
+        for agreed in [0, 1] {
+            let err = lib
+                .relocate_watched_folder(w.id, copy, &[], agreed)
+                .expect_err("two photos are not there");
+            assert!(
+                matches!(
+                    err,
+                    Error::PartialCopy {
+                        found: 1,
+                        total: 3,
+                        ..
+                    }
+                ),
+                "{err}"
+            );
+            assert_eq!(lib.watched_folders().unwrap()[0].path, w.path);
+        }
         assert!(
-            lib.relocate_watched_folder(w.id, copy, &[])
+            lib.relocate_watched_folder(w.id, copy, &[], 2)
                 .unwrap()
                 .changed
         );
@@ -1271,7 +1380,7 @@ mod tests {
         let old_key_0 = lib.item(ids[0]).unwrap().unwrap().thumb_key();
         let old_key_1 = lib.item(ids[1]).unwrap().unwrap().thumb_key();
 
-        let relocated = lib.relocate_watched_folder(w.id, new_root, &[]).unwrap();
+        let relocated = lib.relocate_watched_folder(w.id, new_root, &[], 0).unwrap();
         assert!(relocated.changed);
         assert_eq!(relocated.old_path, r"C:\Users\Alice\Pictures");
         assert_eq!(Path::new(&relocated.watched.path), new_root.as_path());
@@ -1334,37 +1443,37 @@ mod tests {
 
         // Missing folder, file, excluded, overlap with another watched folder, unknown id.
         assert!(matches!(
-            lib.relocate_watched_folder(wa.id, &dir.path().join("nope"), &[]),
+            lib.relocate_watched_folder(wa.id, &dir.path().join("nope"), &[], 0),
             Err(Error::FolderNotFound(_))
         ));
         let file = dir.path().join("f.jpg");
         std::fs::write(&file, b"x").unwrap();
         assert!(matches!(
-            lib.relocate_watched_folder(wa.id, &file, &[]),
+            lib.relocate_watched_folder(wa.id, &file, &[], 0),
             Err(Error::NotAFolder(_))
         ));
         assert!(matches!(
-            lib.relocate_watched_folder(wa.id, cache, std::slice::from_ref(cache)),
+            lib.relocate_watched_folder(wa.id, cache, std::slice::from_ref(cache), 0),
             Err(Error::FolderExcluded { .. })
         ));
         assert!(matches!(
-            lib.relocate_watched_folder(wa.id, other, &[]),
+            lib.relocate_watched_folder(wa.id, other, &[], 0),
             Err(Error::FolderOverlap { .. })
         ));
         assert!(matches!(
-            lib.relocate_watched_folder(999_999, &a, &[]),
+            lib.relocate_watched_folder(999_999, &a, &[], 0),
             Err(Error::NotFound(999_999))
         ));
 
         // Same path is a no-op.
-        let noop = lib.relocate_watched_folder(wa.id, &a, &[]).unwrap();
+        let noop = lib.relocate_watched_folder(wa.id, &a, &[], 0).unwrap();
         assert!(!noop.changed);
         assert!(noop.moved_thumbs.is_empty());
 
         // Relocating into a child of the old path must not trip UNIQUE(path).
         dirs(&d[0], &["sub"]);
         std::fs::write(d[0].join("sub").join("x.jpg"), b"x").unwrap();
-        let nested = lib.relocate_watched_folder(wa.id, &d[0], &[]).unwrap();
+        let nested = lib.relocate_watched_folder(wa.id, &d[0], &[], 0).unwrap();
         assert!(nested.changed);
         assert_eq!(Path::new(&nested.watched.path), d[0].as_path());
     }

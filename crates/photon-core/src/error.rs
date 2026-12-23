@@ -51,6 +51,14 @@ pub enum Error {
     /// one was picked, and scanning it would purge every one of them.
     #[error("none of the photos in {from} are in {to}: choose the folder they are in now")]
     NotTheFolder { from: String, to: String },
+    /// A relocation to a folder that lacks some of the photos, more than the user has agreed
+    /// to: scanned there, those would be purged.
+    #[error("only {found} of {total} photos are in {to}: the folder was not relocated")]
+    PartialCopy {
+        to: String,
+        found: usize,
+        total: usize,
+    },
     #[error("{path} is used by photon itself and cannot be watched")]
     FolderExcluded { path: String },
     #[error("an album needs a name")]
