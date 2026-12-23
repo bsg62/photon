@@ -284,6 +284,42 @@ fn keywords(app: &App) -> Vec<String> {
         .collect()
 }
 
+// The keywords scroll in the dialog and the dialog stands where it stood. The filter is a
+// field above them, drawn when it is scrolled out of sight too, and an egui area is as large
+// as all that is drawn in it: far enough up it no longer fitted the window, and egui pushed
+// the whole dialog up to the window's top.
+#[test]
+fn the_dialog_stands_still_while_its_keywords_are_scrolled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut harness, mut driver, _) = opened_at(dir.path(), "Folders");
+    let engine = harness.state().engine().clone();
+    let id = engine.grid().1.rows(0, 1)[0].id;
+    for n in 0..60 {
+        commands::add_items_tag(&engine, &[id], &format!("keyword {n:02}")).unwrap();
+    }
+    driver.until(&mut harness, "the keywords listed", |app| {
+        app.collections().tags.len() == 60
+    });
+    press(&mut driver, &mut harness, "Tags");
+    assert!(harness.query_by_label("keyword 40").is_none());
+    let stood = harness.get_by_label("Statistics").rect();
+
+    harness.event(egui::Event::PointerMoved(egui::pos2(600.0, 350.0)));
+    driver.act(&mut harness);
+    for _ in 0..12 {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        });
+        driver.act(&mut harness);
+        driver.act(&mut harness);
+        assert_eq!(harness.get_by_label("Statistics").rect(), stood);
+    }
+    assert!(harness.query_by_label("keyword 00").is_none(), "scrolled");
+}
+
 // A keyword renamed in its row is renamed in the library, listed under Changes, and
 // restored from there.
 #[test]

@@ -331,6 +331,12 @@ a press on the scrim - the press, as a menu closes. The question opens with the 
 on "Cancel", so an Enter that came with the dialog deletes nothing. `Modal`'s area fades
 in like any new area, each frame of it asked for: `fade_in(false)`.
 
+**What a dialog holds is drawn in a child ui** (`Ui::new_child`), whose size its area is not told.
+An `egui::Area` is as large as all that is drawn in it, and is moved until it fits the window; a
+text field is drawn where it is even when scrolled out of sight, since egui lets go of one that is
+not. So Settings climbed the window as its keywords were scrolled
+(`the_dialog_stands_still_while_its_keywords_are_scrolled`).
+
 **A dialog grows and fades by the menus' machinery** (ui-shell.md, motion): `Growth::draw`
 about the middle of the rectangle it stood in in its first frame (`DialogView::grows_from`,
 for every dialog: a picker's height changes with its list, the export's with what is said
