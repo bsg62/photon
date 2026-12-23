@@ -430,6 +430,12 @@ impl DialogView {
                     Stroke::new(1.0, color(palette.line)),
                     StrokeKind::Outside,
                 );
+                // What the dialog holds is drawn in a child whose size the area is not told:
+                // an area is as large as all that is drawn in it, and one that does not fit
+                // the window is moved until it does. A field scrolled out of sight is drawn
+                // where it is, far above the dialog, and Settings went up the window as its
+                // keywords were scrolled.
+                let ui = &mut ui.new_child(UiBuilder::new().max_rect(rect));
                 let room = rect.shrink(PAD);
                 let settings_view = &mut self.settings;
                 let sheet = &mut self.sheet;
