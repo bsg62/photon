@@ -3740,17 +3740,12 @@ impl App {
         // written from compare and come back with the rebuild, or changed elsewhere - and
         // its key, another once it is turned or rewritten elsewhere, whose full picture
         // is then made again under the new one.
-        let fresh: Vec<(i64, bool, u64)> = (open.compare.panes().iter())
-            .filter_map(|pane| {
-                (self.entry(pane.id)).map(|entry| (pane.id, entry.starred, entry.thumb_key))
-            })
-            .collect();
-        for (id, starred, key) in fresh {
-            open.compare.starred(id, starred);
-            if let Some(n) = open.compare.rekey(id, key) {
-                open.full[n] = None;
-                open.failed[n] = false;
-            }
+        let rekeyed = open.compare.grid_says(self.grid.version, |id| {
+            (self.entry(id)).map(|entry| (entry.starred, entry.thumb_key))
+        });
+        for n in rekeyed {
+            open.full[n] = None;
+            open.failed[n] = false;
         }
         let wants: Vec<Want> = (open.compare.panes().iter())
             .map(|pane| Want {

@@ -742,7 +742,10 @@ them, as the viewer's are fitted. **A pane follows its photo**: its star and its
 the grid on screen where that holds it - a photo turned elsewhere has its full picture made
 again under its new key - and its star from what was written (`Wrote::Stars`' ids), since in
 Starred a photo unstarred from compare leaves the grid and its pane would say "starred" for
-good, and `S` would unstar it again. Enter opens the pane with the keys in the viewer when
+good, and `S` would unstar it again. **A grid is read once, when it lands, and not at every
+frame** (`Compare::grid_says`): the write's answer can come before the grid it made, and the
+old grid, read again, put the star back for good
+(`a_grid_read_before_a_star_was_written_does_not_put_it_back`). Enter opens the pane with the keys in the viewer when
 the grid on screen holds the photo (the viewer goes through the grid's photos), and
 otherwise does nothing. While a drag is held the keys are its: Escape lets go of it and
 closes nothing. What a pane says beneath it - and to AccessKit, with its star - is only what
