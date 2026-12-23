@@ -18,7 +18,9 @@ then `name_items`).
 
 **Tests of the whole application drive it through `tests/common`'s `Driver`**: `until`
 draws the frames that are asked for, `settle` waits in real time for the other threads,
-`frames_in` counts what a stretch of the clock draws. **A sidebar row is clicked once it
+`frames_in` counts what a stretch of the clock draws. **An event is carried by `act`**:
+`frames_in` draws only the frames asked for, so with none due it draws none and the event is
+heard by nobody - a wheel turned that way failed on CI now and then. **A sidebar row is clicked once it
 is drawn** (`common::click`, `Driver::seen`): Hidden and Starred are there only while
 the library holds something of their kind, which the counts say a moment after the
 grid, and a test that clicked "Hidden" straight after the grid found no such row on
